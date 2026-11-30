@@ -31,10 +31,17 @@ command -v jq >/dev/null 2>&1 || { printf '{"enabled":false,"sources":[],"reason
 # wall time is max(forge), not the sum. Each prints its object (enabled true or
 # false) into its own temp file; a hard-disabled endpoint (GIT_TIMES_<EP>=0) is
 # skipped before launch.
-tmpd="$(mktemp -d "${TMPDIR:-/tmp}/gt-remote.XXXXXX")"
+# No temp dir (TMPDIR gone or full): fail instead of running on with an empty path.
+# The collectors would have nowhere to write and the merge below would report
+# "no-endpoint" for forges that are configured; the caller stamps collector-failed.
+tmpd="$(mktemp -d "${TMPDIR:-/tmp}/gt-remote.XXXXXX")" && [ -d "$tmpd" ] \
+    || { echo "git-times: collect-remote: cannot create a temp dir under ${TMPDIR:-/tmp}" >&2; exit 1; }
 pids=()
+# The EXIT trap removes the temp dir on every exit path; a signal (HUP too: a closed
+# terminal left gt-remote.* behind) stops the endpoint collectors and exits.
 # ${pids[@]+…} guard: empty-array expansion is an error under set -u on bash <4.4
-trap 'kill ${pids[@]+"${pids[@]}"} 2>/dev/null; rm -rf "$tmpd"; exit 143' INT TERM
+trap 'rm -rf "$tmpd"' EXIT
+trap 'kill ${pids[@]+"${pids[@]}"} 2>/dev/null; exit 143' INT TERM HUP
 for ep in forgejo github gitlab; do
     var="GIT_TIMES_$(printf '%s' "$ep" | tr '[:lower:]' '[:upper:]')"
     [ "${!var:-}" = 0 ] && continue   # bash-native indirection — no eval needed
@@ -52,7 +59,7 @@ rm -rf "$tmpd"
 
 # Merge the enabled endpoints. No enabled source → a single disabled object whose
 # reason names the endpoints that were tried (so the renderer can show why).
-printf '%s\n' "$parts" | jq -s '
+printf '%s\n' "$parts" | jq -s "$(gn_wire_cap_jq)"'
     (map(select(type=="object")) ) as $all
     | ($all | map(select(.enabled==true))) as $on
     | if ($on|length)==0 then
@@ -63,8 +70,6 @@ printf '%s\n' "$parts" | jq -s '
       else
         { enabled:true,
           sources:       ($on | map(.source // "remote") | unique),
-          # any forge whose feed came back incomplete (rate limit, page error)
-          truncated:     ($on | map(.truncated // false) | any),
           prs_merged:    ($on | map(.prs_merged)    | add),
           issues_closed: ($on | map(.issues_closed) | add),
           pushes:        ($on | map(.pushes)        | add),
@@ -75,6 +80,6 @@ printf '%s\n' "$parts" | jq -s '
           by_source:     ($on | map({source:(.source // "remote"),
                                       actions:((.pushes//0)+(.prs_merged//0)+(.issues_closed//0))})
                               | sort_by(-.actions)),
-          events:        ($on | map(.events[]?) | sort_by(-.ts) | .[0:16]) }
+          events:        ($on | map(.events[]?) | gn_wire_cap(16)) }
       end
 '

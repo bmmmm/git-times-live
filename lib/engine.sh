@@ -13,7 +13,7 @@
 # API discovery or a configured alias list), so `models`/the `E` picker gate
 # on this too. A new engine is added HERE, in gn_engine_server/gn_served_models
 # below, and in GT_ENGINE_MENU (git-times).
-gn_engine_is_llm() { case "$1" in omlx|ollama|openai|anthropic|api|claude|codex) return 0 ;; *) return 1 ;; esac; }
+gn_engine_is_llm() { case "$1" in omlx|ollama|openai|anthropic|claude|codex) return 0 ;; *) return 1 ;; esac; }
 
 # ── editorial model server (omlx/ollama/openai are OpenAI-compatible) ─────────
 # The base URL + key for an OpenAI-compatible engine, tab-separated; empty for any
@@ -29,7 +29,7 @@ gn_engine_server() {  # gn_engine_server <engine>  → "<url>\t<key>"
 # The models an engine can switch to, one id per line — empty when there is nothing to
 # switch to (server down, no key, missing curl/jq, empty list). Three transports:
 #   omlx/ollama/openai  GET <base>/v1/models (OpenAI-compatible; optional bearer)
-#   anthropic/api       GET api.anthropic.com/v1/models (x-api-key + version header)
+#   anthropic           GET api.anthropic.com/v1/models (x-api-key + version header)
 #   claude/codex        no models endpoint → a configured space-separated alias list
 # Short timeouts: this drives a live `E` key press, so it must never hang the reader.
 # Filter a model-id stream (one per line on stdin) down to chat-capable ids: drop
@@ -47,11 +47,11 @@ gn_chat_models_only() {
 # a configured id never expands against the cwd (same guard as the desk subjects).
 gn_emit_word_list() { local m; set -f; for m in $1; do printf '%s\n' "$m"; done; set +f; }
 gn_served_models() {  # gn_served_models <engine>
-    local engine="$1" s url key cf m
+    local engine="$1" s url key m
     case "$engine" in
         claude) gn_emit_word_list "$GIT_TIMES_CLAUDE_MODELS"; return 0 ;;
         codex)  gn_emit_word_list "$GIT_TIMES_CODEX_MODELS";  return 0 ;;
-        anthropic|api)
+        anthropic)
             # An explicit allowlist short-circuits the live catalog (30+ ids) — the same
             # curated-list pattern as claude/codex, and it needs no key or network.
             if [ -n "$GIT_TIMES_ANTHROPIC_MODELS" ]; then
@@ -60,25 +60,23 @@ gn_served_models() {  # gn_served_models <engine>
             key="$GIT_TIMES_ANTHROPIC_KEY"
             [ -n "$key" ] || return 0
             command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
-            cf="$(mktemp "${TMPDIR:-/tmp}/gt-mdl.XXXXXX")" || return 0
+            # The key rides in a curl config on stdin (-K -): never argv, never a file.
             { printf 'url = "https://api.anthropic.com/v1/models"\n'
               printf 'header = "x-api-key: %s"\n' "$key"
               printf 'header = "anthropic-version: 2023-06-01"\n'
-              printf 'connect-timeout = 3\nmax-time = 8\n'; } > "$cf"
-            curl -sS -K "$cf" 2>/dev/null | jq -r '.data[]?.id // empty' 2>/dev/null
-            rm -f "$cf"
+              printf 'connect-timeout = 3\nmax-time = 8\n'; } \
+                | curl -sS -K - 2>/dev/null | jq -r '.data[]?.id // empty' 2>/dev/null
             return 0 ;;
         omlx|ollama|openai)
             s="$(gn_engine_server "$engine")"; [ -n "$s" ] || return 0
             url="${s%%$'\t'*}"; key="${s#*$'\t'}"
             [ -n "$url" ] || return 0
             command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
-            cf="$(mktemp "${TMPDIR:-/tmp}/gt-mdl.XXXXXX")" || return 0
+            # Config on stdin (-K -): the bearer key never touches argv or disk.
             { printf 'url = "%s/models"\n' "$url"
               printf 'connect-timeout = 2\nmax-time = 5\n'
-              [ -n "$key" ] && printf 'header = "Authorization: Bearer %s"\n' "$key"; } > "$cf"
-            curl -sS -K "$cf" 2>/dev/null | jq -r '.data[]?.id // empty' 2>/dev/null | gn_chat_models_only
-            rm -f "$cf"
+              if [ -n "$key" ]; then printf 'header = "Authorization: Bearer %s"\n' "$key"; fi; } \
+                | curl -sS -K - 2>/dev/null | jq -r '.data[]?.id // empty' 2>/dev/null | gn_chat_models_only
             return 0 ;;
     esac
 }
@@ -104,7 +102,7 @@ gn_editorial_reachable() {  # gn_editorial_reachable <engine>
         template|off)  return 0 ;;
         omlx|ollama)   [ -n "$(gn_served_models "$1")" ] ;;
         openai)        [ -n "$GIT_TIMES_OPENAI_KEY" ] ;;
-        anthropic|api) [ -n "$GIT_TIMES_ANTHROPIC_KEY" ] ;;
+        anthropic)     [ -n "$GIT_TIMES_ANTHROPIC_KEY" ] ;;
         claude)        command -v "$GIT_TIMES_CLAUDE_CMD" >/dev/null 2>&1 ;;
         codex)         command -v "$GIT_TIMES_CODEX_CMD"  >/dev/null 2>&1 ;;
         *)             return 1 ;;
@@ -116,8 +114,8 @@ gn_editorial_reachable() {  # gn_editorial_reachable <engine>
 # CLI blocks ~8s) to every reader start. Reusable only when it is the same
 # engine+model, it was a real engine answer (ok, never a template fallback), it
 # is younger than GIT_TIMES_EDITORIAL_MAX_AGE, and the commit count moved less
-# than GIT_TIMES_EDITORIAL_DELTA. Echoes the reusable .editorial object (tagged
-# reused:true) on rc 0; rc != 0 means consult the engine. drafted_at (stamped by
+# than GIT_TIMES_EDITORIAL_DELTA. Echoes the reusable .editorial object on rc 0;
+# rc != 0 means consult the engine. drafted_at (stamped by
 # apply_editorial_to) anchors the age gate across reuses — generated_at moves on
 # every recollect; older snapshots without it re-draft once and are then stamped.
 gn_editorial_reuse() {  # gn_editorial_reuse <prev-snapshot> <new-base> <engine> <model> <now>
@@ -136,31 +134,32 @@ gn_editorial_reuse() {  # gn_editorial_reuse <prev-snapshot> <new-base> <engine>
         | select($ed.engine == $engine and ($ed.model // "") == $model)
         | select(($now - ($ed.drafted_at // 0)) < $maxage)
         | select((($newc - (.totals.commits // 0)) | if . < 0 then -. else . end) < $delta)
-        | $ed + {reused: true}
+        | $ed
     ' "$prev" 2>/dev/null
 }
 
 # Preload a local model into memory with a one-token round-trip, so the next real
 # editorial call answers warm instead of paying the cold load. No-op (rc 0) for
 # non-server engines; rc 1 if the server is down or the model is not served. The body
-# is built with jq into a mode-600 temp file (no shell-quoting of the model name).
+# is built with jq into a temp file (no shell-quoting of the model name); the curl config
+# (with the key) goes in on stdin.
 gn_model_warm() {  # gn_model_warm <engine> <model>
-    local engine="$1" model="$2" s url key bf cf code
+    local engine="$1" model="$2" s url key bf code
     case "$engine" in omlx|ollama) ;; *) return 0 ;; esac
     [ -n "$model" ] || return 1
     s="$(gn_engine_server "$engine")"; url="${s%%$'\t'*}"; key="${s#*$'\t'}"
     [ -n "$url" ] || return 1
     command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
     bf="$(mktemp "${TMPDIR:-/tmp}/gt-warm.XXXXXX")" || return 1
-    cf="$(mktemp "${TMPDIR:-/tmp}/gt-warm.XXXXXX")" || { rm -f "$bf"; return 1; }
-    jq -nc --arg m "$model" '{model:$m,max_tokens:1,messages:[{role:"user",content:"hi"}]}' > "$bf" || { rm -f "$bf" "$cf"; return 1; }
-    { printf 'url = "%s/chat/completions"\n' "$url"
+    jq -nc --arg m "$model" '{model:$m,max_tokens:1,messages:[{role:"user",content:"hi"}]}' > "$bf" || { rm -f "$bf"; return 1; }
+    # Config on stdin (-K -): the key never touches disk; only the keyless body file does.
+    code="$({ printf 'url = "%s/chat/completions"\n' "$url"
       printf 'header = "content-type: application/json"\n'
       printf 'data-binary = "@%s"\n' "$bf"
       printf 'connect-timeout = 3\nmax-time = 120\n'
-      [ -n "$key" ] && printf 'header = "Authorization: Bearer %s"\n' "$key"; } > "$cf"
-    code="$(curl -sS -o /dev/null -w '%{http_code}' -K "$cf" 2>/dev/null)"
-    rm -f "$bf" "$cf"
+      if [ -n "$key" ]; then printf 'header = "Authorization: Bearer %s"\n' "$key"; fi; } \
+        | curl -sS -o /dev/null -w '%{http_code}' -K - 2>/dev/null)"
+    rm -f "$bf"
     [ "$code" = 200 ]
 }
 

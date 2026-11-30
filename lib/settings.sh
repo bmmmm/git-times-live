@@ -50,15 +50,14 @@ gn_hilite_resolve() {  # gn_hilite_resolve [flag]
 }
 
 # headline — the desk-heading style (`s` cycles band|kicker|card|stamp|off) is
-# sticky. The legacy value `on` (the old double-height toggle) migrates to band.
-# Effective style: flag > last > env > band.
+# sticky. Effective style: flag > last > env > band.
 gn_headline_load() { gn_setting_load last-headlines; }
 gn_headline_save() { gn_setting_save last-headlines "$1"; }  # gn_headline_save <band|kicker|card|stamp|off>
-gn_headline_resolve() {  # gn_headline_resolve [flag] — flag > last > env > band; on→band
+gn_headline_resolve() {  # gn_headline_resolve [flag] — flag > last > env > band
     local flag="${1:-}" p env
-    case "$flag" in band|kicker|card|stamp|off) printf '%s' "$flag"; return ;; on) printf 'band'; return ;; esac
+    case "$flag" in band|kicker|card|stamp|off) printf '%s' "$flag"; return ;; esac
     p="$(gn_headline_load)"
-    case "$p" in band|kicker|card|stamp|off) printf '%s' "$p"; return ;; on) printf 'band'; return ;; esac
+    case "$p" in band|kicker|card|stamp|off) printf '%s' "$p"; return ;; esac
     env="${GIT_TIMES_HEADLINES:-band}"
     case "$env" in band|kicker|card|stamp|off) printf '%s' "$env" ;; *) printf 'band' ;; esac
 }
@@ -76,10 +75,10 @@ gn_engine_resolve() {  # gn_engine_resolve [flag]
     printf '%s' "${GIT_TIMES_EDITORIAL:-template}"
 }
 
-# editorial model — the live model the reader's `M` toggle last picked, sticky PER
-# engine (omlx and ollama serve different model lists). Effective model for an engine:
-# the sticky pick if any, else that engine's env/config default. Only the local
-# server engines carry a switchable model; others return empty.
+# editorial model — the model the reader's `E` picker last chose, sticky PER engine
+# (omlx and ollama serve different model lists). Effective model for an engine: the
+# sticky pick if any, else that engine's env/config default; a non-LLM engine
+# (template/off/facts) returns empty.
 gn_model_load() { gn_setting_load "last-model-$1"; }            # gn_model_load <engine>
 gn_model_save() { gn_setting_save "last-model-$1" "$2"; }       # gn_model_save <engine> <model>
 gn_model_resolve() {  # gn_model_resolve <engine>
@@ -89,7 +88,7 @@ gn_model_resolve() {  # gn_model_resolve <engine>
         omlx)          printf '%s' "$GIT_TIMES_OMLX_MODEL" ;;
         ollama)        printf '%s' "$GIT_TIMES_OLLAMA_MODEL" ;;
         openai)        printf '%s' "$GIT_TIMES_OPENAI_MODEL" ;;
-        anthropic|api) printf '%s' "$GIT_TIMES_ANTHROPIC_MODEL" ;;
+        anthropic)     printf '%s' "$GIT_TIMES_ANTHROPIC_MODEL" ;;
         claude)        printf '%s' "$GIT_TIMES_CLAUDE_MODEL" ;;
         codex)         printf '%s' "$GIT_TIMES_CODEX_MODEL" ;;
         *)             printf '' ;;
@@ -97,7 +96,7 @@ gn_model_resolve() {  # gn_model_resolve <engine>
 }
 
 # ── reader animations — the wire (news ticker) & the pulse (activity strip) ──
-# Sticky like the theme: the panel (`A`) persists "ticker=.. tickerdir=.. pulse=..
+# Sticky like the theme: the settings panel (`C`) persists "ticker=.. tickerdir=.. pulse=..
 # pulsedir=.. tick=..", and that beats the env baseline (GIT_TIMES_ANIM turns both
 # elements on; GIT_TIMES_TICKER/_PULSE and *_DIR override per element;
 # GIT_TIMES_ANIM_TICK is the seconds-per-step heartbeat).

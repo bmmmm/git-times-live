@@ -2,13 +2,15 @@
 # Shared helpers for git-times. Sourced by the subcommand scripts; not executed
 # directly. All config is env-overridable so the offline test suite can pin it.
 
-# git-times needs bash 4.2+ (mapfile, declare -A, ${x^^}, fractional read -t, and the
+# git-times needs bash 4.4+ (mapfile, declare -A, ${x^^}, fractional read -t, and the
 # printf '%(...)T' time format the live channel polls the clock with — added in 4.2, it
-# silently prints the literal format on 4.0/4.1). macOS ships bash 3.2 as /bin/bash, where
-# these fail with cryptic runtime errors — so every entry script sources this first and we
-# fail loud with the fix instead.
-if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 2 ]; }; then
-    printf 'git-times: requires bash >= 4.2, but this is bash %s.\n' "${BASH_VERSION:-?}" >&2
+# silently prints the literal format on 4.0/4.1). 4.4 because before it an empty array
+# "${arr[@]}" is an unbound-variable error under set -u, and several sites expand arrays
+# that can be empty (zero discovered repos, no back issues, the archive flag list).
+# macOS ships bash 3.2 as /bin/bash, where these fail with cryptic runtime errors — so
+# every entry script sources this first and we fail loud with the fix instead.
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 4 ]; }; then
+    printf 'git-times: requires bash >= 4.4, but this is bash %s.\n' "${BASH_VERSION:-?}" >&2
     printf '  macOS ships 3.2 as /bin/bash — install a newer one: brew install bash\n' >&2
     exit 1
 fi
@@ -16,8 +18,17 @@ fi
 # Resolve git-times' own install dir from THIS file's path (symlink-followed by the
 # entry script), independent of the caller's cwd — so config + lib are found whether
 # you run git-times from a project, the shell greeting in $HOME, or a launchd timer.
-GN_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GN_ROOT="$(cd "$GN_LIB_DIR/.." && pwd)"
+# CDPATH is emptied for the cd: an exported CDPATH would send a relative `cd lib` to a
+# same-named dir elsewhere and make cd print that path into the substitution.
+GN_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+GN_ROOT="$(CDPATH='' cd -- "$GN_LIB_DIR/.." && pwd)"
+
+# git reads these from the environment before any -C: an inherited GIT_DIR (a git hook,
+# a shell that exported it) would make every repo the collectors visit report that one
+# repo history. git-times always names its repos itself, so drop them. And no git call
+# here may stop to ask for credentials: the collectors and the cache warmer run unattended.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+export GIT_TERMINAL_PROMPT=0
 
 # Load git-times' own config from the repo-root .env (gitignored; copy .env.example to
 # it). It lives WITH the tool and is resolved relative to this file, so the same config
@@ -27,9 +38,50 @@ GN_ROOT="$(cd "$GN_LIB_DIR/.." && pwd)"
 # (which a fresh source of the file would otherwise clobber). Shared cloud keys you
 # already export globally (ANTHROPIC_API_KEY, …) are still picked up via the env
 # fallbacks below; put git-times-specific keys/settings in the repo .env.
+# The file runs with nounset off (a line like X="$UNSET/dir" must not abort every
+# command with no output), and the caller's -u / -a state is restored after it. Its
+# stderr stays muted: a bash error message would quote the offending line, and the
+# file holds keys. A syntax error is reported as one line naming the file instead.
+# Once loaded, GIT_TIMES_NO_ENV=1 is exported: every value the file set is already
+# exported (set -a), so child scripts inherit them, including anything the parent
+# changed since (a --theme, a width, a home), instead of re-reading the file over it.
 if [ -z "${GIT_TIMES_NO_ENV:-}" ] && [ -f "$GN_ROOT/.env" ]; then
-    set -a; . "$GN_ROOT/.env" 2>/dev/null || true; set +a
+    _gn_opts="$-"
+    "${BASH:-bash}" -n "$GN_ROOT/.env" 2>/dev/null \
+        || printf 'git-times: %s does not load cleanly (syntax error or unreadable); check it with: bash -n %s\n' \
+                  "$GN_ROOT/.env" "$GN_ROOT/.env" >&2
+    set +u -a; . "$GN_ROOT/.env" 2>/dev/null || true; set +a
+    case "$_gn_opts" in *a*) set -a ;; esac
+    case "$_gn_opts" in *u*) set -u ;; *) set +u ;; esac
+    unset _gn_opts
+    export GIT_TIMES_NO_ENV=1
 fi
+
+# The one sanitizer for every numeric setting and flag. Prints exactly one decimal
+# integer without leading zeros. <value> counts when it is 1 to 10 digits and nothing
+# else; it is then read base 10 (bash arithmetic would take a leading 0 as octal: 08 is
+# an error, 010 is 8) and clamped to [min, max] where those are given (an empty bound is
+# no bound). Anything else (empty, signed, spaced, 11+ digits) prints <default>.
+# Returns 0 when the value was valid, clamped or not; 1 when it fell back.
+gn_uint() {  # gn_uint <value> <default> [min] [max]
+    local _gn_u_out _gn_u_rc
+    _gn_uint_to _gn_u_out "$@"; _gn_u_rc=$?
+    printf '%s' "$_gn_u_out"
+    return "$_gn_u_rc"
+}
+# Same rules, but assigns the result to the variable named <var> instead of printing:
+# no subshell, so the settings below cost no fork on each of the many lib sources.
+_gn_uint_to() {  # _gn_uint_to <var> <value> <default> [min] [max]
+    local _gn_u_v="${2:-}"
+    case "$_gn_u_v" in
+        ''|*[!0-9]*) printf -v "$1" '%s' "${3:-}"; return 1 ;;
+    esac
+    [ "${#_gn_u_v}" -le 10 ] || { printf -v "$1" '%s' "${3:-}"; return 1; }
+    _gn_u_v=$(( 10#$_gn_u_v ))
+    if [ -n "${4:-}" ] && [ "$_gn_u_v" -lt "$4" ]; then _gn_u_v="$4"; fi
+    if [ -n "${5:-}" ] && [ "$_gn_u_v" -gt "$5" ]; then _gn_u_v="$5"; fi
+    printf -v "$1" '%s' "$_gn_u_v"
+}
 
 # ── config (env-overridable; tracked source keeps placeholders, real values
 #    come from the repo-root .env via the privacy pattern) ─────────────────────
@@ -44,27 +96,35 @@ GIT_TIMES_AUTHORS="${GIT_TIMES_AUTHORS:-}"             # git log --author regex;
 GIT_TIMES_TZ="${GIT_TIMES_TZ:-}"                       # ""/system = machine zone; else an IANA name
 GIT_TIMES_TZ_MENU="${GIT_TIMES_TZ_MENU:-UTC Europe/London Europe/Berlin Europe/Moscow America/New_York America/Chicago America/Los_Angeles America/Sao_Paulo Asia/Dubai Asia/Kolkata Asia/Shanghai Asia/Tokyo Australia/Sydney Pacific/Auckland}"  # the picker's examples
 GIT_TIMES_CACHE_TTL="${GIT_TIMES_CACHE_TTL:-1800}"     # seconds before greeting triggers a refresh
-case "$GIT_TIMES_CACHE_TTL" in ''|*[!0-9]*) GIT_TIMES_CACHE_TTL=1800 ;; esac  # non-numeric → default, not a raw error on every shell open
+_gn_uint_to GIT_TIMES_CACHE_TTL "$GIT_TIMES_CACHE_TTL" 1800 || true  # non-numeric → default, not a raw error on every shell open
 # An LLM editorial is expensive (a CLI engine blocks ~8s), so routine recollects
 # reuse the cached text and only re-consult the engine when the story moved or the
 # text aged out — see gn_editorial_reuse. Manual triggers (`R` in the reader,
 # --redraft) bypass the gate.
 GIT_TIMES_EDITORIAL_MAX_AGE="${GIT_TIMES_EDITORIAL_MAX_AGE:-86400}"  # seconds an LLM editorial may ride along unchanged
-case "$GIT_TIMES_EDITORIAL_MAX_AGE" in ''|*[!0-9]*) GIT_TIMES_EDITORIAL_MAX_AGE=86400 ;; esac
+_gn_uint_to GIT_TIMES_EDITORIAL_MAX_AGE "$GIT_TIMES_EDITORIAL_MAX_AGE" 86400 || true
 GIT_TIMES_EDITORIAL_DELTA="${GIT_TIMES_EDITORIAL_DELTA:-20}"         # commit-count move that forces a re-draft
-case "$GIT_TIMES_EDITORIAL_DELTA" in ''|*[!0-9]*) GIT_TIMES_EDITORIAL_DELTA=20 ;; esac
+_gn_uint_to GIT_TIMES_EDITORIAL_DELTA "$GIT_TIMES_EDITORIAL_DELTA" 20 || true
 GIT_TIMES_EDITORIAL="${GIT_TIMES_EDITORIAL:-template}" # off|template|omlx|ollama|openai|anthropic|claude|codex
 # Feature precompute: "auto" lets `git-times refresh` (and so the cache-warmer) write
 # the engine-drafted feature page right after a refresh — see `git-times feature write`.
 GIT_TIMES_FEATURE="${GIT_TIMES_FEATURE:-off}"          # off|auto
 GIT_TIMES_MAX_COMMITS="${GIT_TIMES_MAX_COMMITS:-300}"  # cap on the kept event list
-case "$GIT_TIMES_MAX_COMMITS" in ''|*[!0-9]*) GIT_TIMES_MAX_COMMITS=300 ;; *) [ "$GIT_TIMES_MAX_COMMITS" -ge 1 ] || GIT_TIMES_MAX_COMMITS=300 ;; esac  # non-numeric or 0 → default (0 slices .commits to empty → no feed; feeds jq slice / arithmetic)
+_gn_uint_to GIT_TIMES_MAX_COMMITS "$GIT_TIMES_MAX_COMMITS" 300 || true
+[ "$GIT_TIMES_MAX_COMMITS" -ge 1 ] || GIT_TIMES_MAX_COMMITS=300  # non-numeric or 0 → default (0 slices .commits to empty → no feed; feeds jq slice / arithmetic)
 GIT_TIMES_MAX_WIDTH="${GIT_TIMES_MAX_WIDTH:-140}"      # readable cap on the content column
-case "$GIT_TIMES_MAX_WIDTH" in ''|*[!0-9]*) GIT_TIMES_MAX_WIDTH=140 ;; esac  # non-numeric → default (feeds gn_width clamp)
+_gn_uint_to GIT_TIMES_MAX_WIDTH "$GIT_TIMES_MAX_WIDTH" 140 || true  # non-numeric → default (feeds gn_width clamp)
 GIT_TIMES_HEATMAP_WEEKS="${GIT_TIMES_HEATMAP_WEEKS:-53}" # activity-map span: week-columns to collect
-case "$GIT_TIMES_HEATMAP_WEEKS" in ''|*[!0-9]*) GIT_TIMES_HEATMAP_WEEKS=53 ;; esac  # non-numeric → default (feeds hsince arithmetic)
+_gn_uint_to GIT_TIMES_HEATMAP_WEEKS "$GIT_TIMES_HEATMAP_WEEKS" 53 || true  # non-numeric → default (feeds hsince arithmetic)
 GIT_TIMES_SESSION_GAP_MIN="${GIT_TIMES_SESSION_GAP_MIN:-90}" # marathon: idle minutes that split one coding session from the next
-case "$GIT_TIMES_SESSION_GAP_MIN" in ''|*[!0-9]*) GIT_TIMES_SESSION_GAP_MIN=90 ;; *) [ "$GIT_TIMES_SESSION_GAP_MIN" -ge 1 ] || GIT_TIMES_SESSION_GAP_MIN=90 ;; esac  # non-numeric or <1 → default (0 would split every commit → marathon vanishes)
+_gn_uint_to GIT_TIMES_SESSION_GAP_MIN "$GIT_TIMES_SESSION_GAP_MIN" 90 || true
+[ "$GIT_TIMES_SESSION_GAP_MIN" -ge 1 ] || GIT_TIMES_SESSION_GAP_MIN=90  # non-numeric or <1 → default (0 would split every commit → marathon vanishes)
+# Deadlines (seconds, run through gn_timeout) for external CLIs that can stall on the
+# network: one gh / glab call, and one claude / codex editorial run. 0 = no limit.
+GIT_TIMES_CLI_TIMEOUT="${GIT_TIMES_CLI_TIMEOUT:-20}"
+_gn_uint_to GIT_TIMES_CLI_TIMEOUT "$GIT_TIMES_CLI_TIMEOUT" 20 || true
+GIT_TIMES_LLM_CLI_TIMEOUT="${GIT_TIMES_LLM_CLI_TIMEOUT:-300}"
+_gn_uint_to GIT_TIMES_LLM_CLI_TIMEOUT "$GIT_TIMES_LLM_CLI_TIMEOUT" 300 || true
 GIT_TIMES_THEME="${GIT_TIMES_THEME:-neon}"            # palette: neon|dracula|gruvbox|matrix|miami|tokyo|ember|uwu|mono
 GIT_TIMES_HIGHLIGHT="${GIT_TIMES_HIGHLIGHT:-on}"      # accent repo headings + type dots per theme: on|off
 GIT_TIMES_HEADLINES="${GIT_TIMES_HEADLINES:-band}"   # desk heading style: band|kicker|card|stamp|off
@@ -92,21 +152,22 @@ GIT_TIMES_GITLAB_TOKEN="${GIT_TIMES_GITLAB_TOKEN:-${GITLAB_TOKEN:-}}"
 # engine reads only its own vars below; nothing here ever puts a key on the CLI.
 #
 # omlx + ollama are OpenAI-compatible local servers (`omlx serve …`, `ollama serve`)
-# reached over their /chat/completions endpoint — no gateii, no wrapper command.
-GIT_TIMES_OMLX_URL="${GIT_TIMES_OMLX_URL:-http://localhost:8000/v1}"
+# reached over their /chat/completions endpoint — no gateii, no wrapper command. omlx
+# also reads the generic OMLX_URL / OMLX_API_KEY when the GIT_TIMES_ names are unset
+# (an app-specific key: an omlx gateway can then revoke git-times on its own).
+GIT_TIMES_OMLX_URL="${GIT_TIMES_OMLX_URL:-${OMLX_URL:-http://localhost:8000/v1}}"
 GIT_TIMES_OMLX_MODEL="${GIT_TIMES_OMLX_MODEL:-gemma-4-e2b-it-4bit}"
-GIT_TIMES_OMLX_KEY="${GIT_TIMES_OMLX_KEY:-}"                  # usually none for a local server
+GIT_TIMES_OMLX_KEY="${GIT_TIMES_OMLX_KEY:-${OMLX_API_KEY:-}}"   # none for a bare local server
 GIT_TIMES_OLLAMA_URL="${GIT_TIMES_OLLAMA_URL:-http://localhost:11434/v1}"
 GIT_TIMES_OLLAMA_MODEL="${GIT_TIMES_OLLAMA_MODEL:-llama3.2}"
 # openai: any OpenAI-compatible cloud endpoint. Key from the environment only.
 GIT_TIMES_OPENAI_URL="${GIT_TIMES_OPENAI_URL:-https://api.openai.com/v1}"
 GIT_TIMES_OPENAI_KEY="${GIT_TIMES_OPENAI_KEY:-${OPENAI_API_KEY:-}}"
 GIT_TIMES_OPENAI_MODEL="${GIT_TIMES_OPENAI_MODEL:-gpt-4o-mini}"
-# anthropic: the Messages API (the old `api` engine — `api` still works as an alias).
-# Key from GIT_TIMES_ANTHROPIC_KEY, then the legacy GIT_TIMES_API_KEY, then the
-# standard ANTHROPIC_API_KEY. Never passed on the CLI (curl -K config on stdin).
-GIT_TIMES_ANTHROPIC_KEY="${GIT_TIMES_ANTHROPIC_KEY:-${GIT_TIMES_API_KEY:-${ANTHROPIC_API_KEY:-}}}"
-GIT_TIMES_ANTHROPIC_MODEL="${GIT_TIMES_ANTHROPIC_MODEL:-${GIT_TIMES_API_MODEL:-claude-haiku-4-5-20251001}}"
+# anthropic: the Messages API. Key from GIT_TIMES_ANTHROPIC_KEY, then the standard
+# ANTHROPIC_API_KEY. Never passed on the CLI (curl -K config on stdin).
+GIT_TIMES_ANTHROPIC_KEY="${GIT_TIMES_ANTHROPIC_KEY:-${ANTHROPIC_API_KEY:-}}"
+GIT_TIMES_ANTHROPIC_MODEL="${GIT_TIMES_ANTHROPIC_MODEL:-claude-haiku-5-5}"
 # claude / codex: drive an installed CLI (Claude Code headless / OpenAI Codex). The
 # command is overridable; an empty model means the CLI's own default. Absent → template.
 GIT_TIMES_CLAUDE_CMD="${GIT_TIMES_CLAUDE_CMD:-claude}"
@@ -168,21 +229,89 @@ gn_require() {  # gn_require <cmd> <hint>
     fi
 }
 
+# Append <pid> and everything under it to the array _GN_TREE, children first. pgrep -P
+# walks one level at a time. Where the process list cannot be read (no pgrep, a
+# sandbox) the list is just <pid>.
+_gn_tree_pids() {  # _gn_tree_pids <pid>
+    local _gn_tp_c
+    for _gn_tp_c in $(pgrep -P "$1" 2>/dev/null); do _gn_tree_pids "$_gn_tp_c"; done
+    _GN_TREE+=("$1")
+}
+
+# Run an external command (not a shell function) under a deadline, stdin, stdout and
+# stderr passed through. Returns the command status, or 124 when the deadline hit: the
+# command and its children then get TERM, and KILL after a 2 second grace if the
+# command itself is still there. <seconds> empty, 0 or not a number = no limit. Uses
+# timeout / gtimeout when on PATH; where neither is installed the fallback is a bash
+# watchdog. Without job control bash starts a background job with
+# stdin from /dev/null, so the fallback hands stdin over explicitly (<&0): claude -p
+# reads its prompt from a pipe. The watchdog only ever writes to /dev/null, so a caller
+# reading the output through $( ) never waits for its sleep.
+gn_timeout() {  # gn_timeout <seconds> <command> [args...]
+    local _gn_t_secs _gn_t_bin _gn_t_pid _gn_t_wd _gn_t_rc=0 _gn_t_start _gn_t_fired=0
+    _gn_uint_to _gn_t_secs "${1:-}" 0 || true
+    shift
+    if [ "$_gn_t_secs" -eq 0 ]; then "$@" || return; return 0; fi
+    _gn_t_bin="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null)" || _gn_t_bin=""
+    if [ -n "$_gn_t_bin" ]; then
+        _gn_t_start=$SECONDS
+        "$_gn_t_bin" -k 2 "$_gn_t_secs" "$@" || _gn_t_rc=$?
+        # The binary reports a command it had to KILL as 128+9 rather than 124.
+        if [ "$_gn_t_rc" -eq 137 ] && [ $(( SECONDS - _gn_t_start )) -ge "$_gn_t_secs" ]; then _gn_t_rc=124; fi
+        return "$_gn_t_rc"
+    fi
+    "$@" <&0 &
+    _gn_t_pid=$!
+    (
+        fired=0; sp=""; _GN_TREE=()
+        trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit "$fired"' TERM
+        sleep "$_gn_t_secs" & sp=$!; wait "$sp"
+        # The deadline ends the whole tree, as the timeout binary does: a CLI that
+        # started children (node does) would leave them running, reparented, and one
+        # that holds the stdout pipe keeps a $( ) around this call waiting. The pids
+        # are listed before the TERM, so the KILL still finds a child whose parent
+        # is gone by then.
+        _gn_tree_pids "$_gn_t_pid"
+        kill -0 "$_gn_t_pid" 2>/dev/null && fired=1
+        kill -TERM "${_GN_TREE[@]}" 2>/dev/null
+        sleep 2 & sp=$!; wait "$sp"
+        kill -KILL "${_GN_TREE[@]}" 2>/dev/null
+        exit "$fired"
+    ) </dev/null >/dev/null 2>&1 &
+    _gn_t_wd=$!
+    # A trapped signal (the reader traps WINCH) ends wait early, with a status above
+    # 128 and the command still running: wait again until it is really gone.
+    while :; do
+        _gn_t_rc=0; wait "$_gn_t_pid" || _gn_t_rc=$?
+        [ "$_gn_t_rc" -gt 128 ] && kill -0 "$_gn_t_pid" 2>/dev/null || break
+    done
+    kill -TERM "$_gn_t_wd" 2>/dev/null || true
+    # The watchdog exits 1 only when it fired; a TERM before its trap was set is 143.
+    wait "$_gn_t_wd" || _gn_t_fired=$?
+    [ "$_gn_t_fired" -eq 1 ] && return 124
+    return "$_gn_t_rc"
+}
+
 # date(1) is BSD on macOS (-r EPOCH) and GNU on Linux (-d @EPOCH). Detect once.
 if date -r 0 +%s >/dev/null 2>&1; then _GN_DATE=bsd; else _GN_DATE=gnu; fi
+# LC_ALL=C: %a / %b follow the process locale (Mi., Juni), but every page is English
+# and the grids count one ASCII column per label character. The zone still comes from
+# TZ; only the names are pinned.
 gn_date() {  # gn_date <epoch> <+fmt>
-    if [ "$_GN_DATE" = bsd ]; then date -r "$1" "$2"; else date -d "@$1" "$2"; fi
+    if [ "$_GN_DATE" = bsd ]; then LC_ALL=C date -r "$1" "$2"; else LC_ALL=C date -d "@$1" "$2"; fi
 }
 
 # Window bounds [SINCE, UNTIL) for a timeframe, as "SINCE UNTIL" epochs.
 # week  = since most recent Monday 00:00 (local) · month = since the 1st 00:00.
 gn_window() {  # gn_window <7d|week|month|30d> <now-epoch>
-    local tf="$1" now="$2" since until midnight secs wday mday anchor back
+    local tf="$1" now="$2" since until midnight secs wday mday anchor back day
     # Self-defending guard: every call site passes the parse_opts-sanitised NOW today, but
     # a crafted non-numeric now would otherwise reach the $(( now - ... )) sinks below
-    # (arithmetic injection) and an empty now would emit a garbage negative window. Clamp
-    # anything non-numeric to the real clock.
-    case "$now" in ''|*[!0-9]*) now=$(date +%s) ;; esac
+    # (arithmetic injection), an empty or zero now would emit a garbage negative window
+    # and a leading zero would read as octal. gn_uint rules, then anything not > 0 is
+    # clamped to the real clock.
+    _gn_uint_to now "$now" 0 || true
+    [ "$now" -gt 0 ] || now="$(date +%s)"
     until="$now"
     case "$tf" in
         7d)  since=$(( now - 7*86400 )) ;;
@@ -198,10 +327,21 @@ gn_window() {  # gn_window <7d|week|month|30d> <now-epoch>
             # Walk back from a NOON anchor, then re-derive that day's local 00:00.
             # Stepping midnight by a fixed N*86400 drifts by the DST offset when the span
             # crosses a transition, landing 'since' at 23:00/01:00 of the start day; noon
-            # ± the 1h DST shift stays inside the same day, so the re-derived 00:00 is exact.
+            # ± the 1h DST shift stays inside the same day, so the anchor's DATE is exact.
             anchor=$(( midnight + 12*3600 - back*86400 ))
-            secs=$(( 10#$(gn_date "$anchor" +%H)*3600 + 10#$(gn_date "$anchor" +%M)*60 + 10#$(gn_date "$anchor" +%S) ))
-            since=$(( anchor - secs )) ;;
+            # 00:00 comes from that calendar date, not from anchor minus its wall-clock
+            # seconds: when the start day is itself a transition day (a 23h or 25h day),
+            # noon minus 12 wall-clock hours is 23:00 the day before or 01:00. Should the
+            # parse fail (a zone whose 00:00 does not exist that day, under GNU date),
+            # the wall-clock subtraction is the fallback.
+            day="$(gn_date "$anchor" +%Y-%m-%d)"
+            if [ "$_GN_DATE" = bsd ]; then since="$(date -j -f '%Y-%m-%d %H:%M:%S' "$day 00:00:00" +%s 2>/dev/null)"
+            else since="$(date -d "$day 00:00:00" +%s 2>/dev/null)"; fi
+            case "$since" in
+                ''|*[!0-9]*)
+                    secs=$(( 10#$(gn_date "$anchor" +%H)*3600 + 10#$(gn_date "$anchor" +%M)*60 + 10#$(gn_date "$anchor" +%S) ))
+                    since=$(( anchor - secs )) ;;
+            esac ;;
         *)   since=$(( now - 7*86400 )) ;;
     esac
     printf '%s %s' "$since" "$until"
@@ -248,6 +388,48 @@ gn_toepoch_jq() {
 EOF
 }
 
+# Emit the shared jq `gn_streak($d; $today)` def: the current run of active days in
+# the YYYY-MM-DD list $d, ending today with a 1-day grace (today may have no commit
+# yet, the walk then starts at yesterday). Returns {n: run length, gap: the inactive
+# day the walk stopped at}. aggregate.sh reads .n; collect-heatmap.sh reads .gap to
+# learn whether the run reached the edge of what it scanned. Day-stepping runs on
+# UTC-interpreted calendar dates (jq mktime is UTC), so the 86400 step is exact and
+# never drifts at a DST transition. The set lookup keeps the walk linear.
+gn_streak_jq() {
+    cat <<'EOF'
+    def gn_prevday: strptime("%Y-%m-%d") | mktime | . - 86400 | strftime("%Y-%m-%d");
+    def gn_streak($d; $today):
+      ($d | map({key: ., value: true}) | from_entries) as $on
+      | [(if $on[$today] then $today else ($today | gn_prevday) end), 0]
+      | until($on[.[0]] | not; [(.[0] | gn_prevday), .[1] + 1])
+      | {n: .[1], gap: .[0]};
+EOF
+}
+
+# Conventional-commit types every desk recognises (aggregate.sh for the front page,
+# live.sh for the wire). One list, so a subject reads the same type everywhere; any
+# other `word:` prefix (wip:, merge:, a ticket key) counts as "other".
+GN_COMMIT_TYPES="feat fix docs refactor perf test ci build style chore revert"
+# The one header rule both desks apply to a subject: a letters-only type, an optional
+# non-empty (scope) holding no closing paren, an optional breaking !, then a colon.
+# The type is lowercased and counts only when it is one of GN_COMMIT_TYPES. Written as
+# POSIX ERE that Oniguruma reads the same way, so bash [[ =~ ]] (live.sh) and jq
+# match() (aggregate.sh) share this one string: group 1 = type, group 3 = scope.
+GN_COMMIT_RE='^([a-zA-Z]+)(\(([^)]+)\))?(!)?:'
+
+# Emit the shared jq `gn_wire_cap($n)` def: cap a mapped event list (each item has
+# .kind and .ts) to n, PR and issue events first, then pushes and the rest by
+# recency; the result is newest-first. A plain newest-n cut let a burst of pushes
+# crowd every PR and issue off the wire while the counts still reported them.
+gn_wire_cap_jq() {
+    cat <<'EOF'
+    def gn_wire_cap($n):
+      (map(select(.kind == "pr" or .kind == "issue")) | sort_by(-.ts)) as $pi
+      | (map(select(.kind != "pr" and .kind != "issue")) | sort_by(-.ts)) as $rest
+      | ($pi + $rest) | .[0:$n] | sort_by(-.ts);
+EOF
+}
+
 # Emit the shared jq `gn_dark($src)` def for the forge collectors. It builds the
 # fail-soft disabled payload for the case where the feed slurp contains NO array at
 # all — every page body was a JSON error object. curl exits 0 on HTTP 4xx, so a 401
@@ -275,14 +457,14 @@ EOF
 # caller-defined function taking a 1-based page number and printing that page's
 # body (a JSON array), or failing. Paging stops at <maxpages>, at a short page
 # (fewer than <limit> rows), or when the optional <stop_fn> — given the page body —
-# returns true. A mid-paging fetch failure emits the {"gt_truncated":true} marker
-# so the downstream jq pass flags the feed as incomplete. Factored out of the
-# github/gitlab/forgejo collectors, which carried five byte-identical copies.
+# returns true. A mid-paging fetch failure keeps the pages already read and stops.
+# Factored out of the github/gitlab/forgejo collectors, which carried five
+# byte-identical copies.
 gn_page_feed() {  # gn_page_feed <maxpages> <limit> <fetch_fn> [stop_fn]
     local maxpages="$1" limit="$2" fetch="$3" stop="${4:-}" page=1 body n
     while [ "$page" -le "$maxpages" ]; do
         body="$("$fetch" "$page")" \
-            || { [ "$page" -gt 1 ] && printf '{"gt_truncated":true}\n'; break; }
+            || break
         printf '%s\n' "$body"
         n="$(printf '%s' "$body" | jq 'if type=="array" then length else 0 end' 2>/dev/null || echo 0)"
         [ "${n:-0}" -lt "$limit" ] && break
@@ -292,55 +474,166 @@ gn_page_feed() {  # gn_page_feed <maxpages> <limit> <fetch_fn> [stop_fn]
     return 0   # the RAW stream is on stdout; the caller reads that, not our rc
 }
 
-# Resolve the --authors filter for one repo. "@me" → that repo's own git identity
-# (user.email can differ per repo); an unresolved @me yields empty (no filter,
-# rather than an empty desk). Any other value (regex / empty) passes through.
-gn_repo_author() {  # gn_repo_author <repo> <authors>
-    if [ "$2" = "@me" ]; then
-        # @me → this repo's effective git identity (local → global → system). When git
-        # has no user.email configured anywhere, return a sentinel that matches no author
-        # rather than an empty string: the collectors omit --author when this is empty,
-        # which would silently widen "@me" to ALL authors.
-        local me; me="$(git -C "$1" config user.email 2>/dev/null || true)"
-        [ -n "$me" ] || { printf 'git-times-no-identity'; return; }
-        # git --author is a REGEX match, so an unescaped '.' in the email matches any
-        # char — a.b@c would also catch axb@c, mis-attributing another committer to you.
-        # Escape the metacharacters that are literal-when-escaped in BOTH basic and
-        # extended POSIX regex (. [ ] ^ $ * \). The quantifier-flippers (+ ? ( ) { } |)
-        # are left as-is: escaping them changes meaning under BRE, which is git's default.
-        # Emails are ASCII, so a byte loop is safe (and forks nothing).
-        local out="" i c
-        for (( i=0; i<${#me}; i++ )); do
-            c="${me:i:1}"
-            case "$c" in '\'|'.'|'['|']'|'^'|'$'|'*') out+="\\$c" ;; *) out+="$c" ;; esac
-        done
-        printf '%s' "$out"
-    else
-        printf '%s' "$2"
-    fi
+# File mtime as epoch seconds on stdout (0 when unreadable). Trying BSD `stat -f %m`
+# first and falling back to GNU is wrong on Linux: GNU `stat -f` is --file-system and
+# takes %m as a second FILE, so it prints filesystem info and fails, and the fallback
+# output lands after that junk. Pick the flavour by probing, then call it once.
+gn_mtime() {  # gn_mtime <path>
+    if stat -f '%m' / >/dev/null 2>&1; then stat -f '%m' "$1" 2>/dev/null || echo 0
+    else stat -c '%Y' "$1" 2>/dev/null || echo 0; fi
 }
 
-# Discover git repos under the configured roots (one repo path per line).
-gn_discover_repos() {  # gn_discover_repos [roots...]
-    # Roots are whitespace-separated (the GIT_TIMES_ROOTS default) OR newline-separated
-    # — a newline-separated list lets an individual root path contain spaces. Iterate
-    # one root per line so neither a root nor a discovered repo path is word-split.
-    local roots="${*:-$GIT_TIMES_ROOTS}" root list
+# The --authors filter for one repo as git arguments, in two global arrays. Prints
+# nothing: call it directly, never inside $( ), or the arrays stay in the subshell.
+#   GN_AUTHOR_GIT_OPTS  between git and the subcommand: git "${GN_AUTHOR_GIT_OPTS[@]}" -C <repo> log
+#   GN_AUTHOR_LOG_OPTS  right after log:                 log "${GN_AUTHOR_LOG_OPTS[@]}" ...
+# Empty <authors>: both empty, every author counts. "@me": the repo git identity
+# (user.email, local → global → system) matched as a fixed string inside its angle
+# brackets. That anchors both ends (jo@x.dev never matches banjo@x.dev or
+# jo@x.dev.example.org), needs no escaping, and no grep.patternType in the user config
+# can reinterpret it. log.mailmap=false matches the raw author header that user.email
+# belongs to: a .mailmap rewriting that address would otherwise hide every commit. No
+# identity configured anywhere: a fixed author that matches nobody, never an empty
+# filter, which would widen @me to every author. Any other value is the user regex,
+# pinned to basic POSIX syntax whatever the git config says.
+gn_author_opts() {  # gn_author_opts <repo> <authors>
+    GN_AUTHOR_GIT_OPTS=(); GN_AUTHOR_LOG_OPTS=()
+    case "${2:-}" in
+        '') ;;
+        @me)
+            local me; me="$(git -C "$1" config user.email 2>/dev/null)" || me=""
+            [ -n "$me" ] || me="git-times-no-identity"
+            GN_AUTHOR_GIT_OPTS=(-c log.mailmap=false)
+            GN_AUTHOR_LOG_OPTS=(--fixed-strings "--author=<$me>") ;;
+        *)
+            GN_AUTHOR_GIT_OPTS=(-c grep.patternType=basic -c grep.extendedRegexp=false)
+            GN_AUTHOR_LOG_OPTS=("--author=$2") ;;
+    esac
+}
+
+# The configured roots, one per line, as given (no existence check). Roots are
+# whitespace-separated (the GIT_TIMES_ROOTS default) OR newline-separated: a
+# newline-separated list lets an individual root path contain spaces. The split runs
+# with globbing off, so a * or ? stays literal instead of expanding against the cwd. A
+# leading ~ or ~/ becomes $HOME (a quoted value in the .env keeps it literal).
+gn_split_roots() {  # gn_split_roots [roots...]
+    local roots="${*:-$GIT_TIMES_ROOTS}" root
     case "$roots" in
-        *$'\n'*) list="$roots" ;;                  # newline-separated → spaces in paths safe
-        *)       list="$(printf '%s\n' $roots)" ;; # whitespace-separated → one root per line
+        *$'\n'*) ;;                                           # newline-separated → spaces in paths safe
+        *)       roots="$(set -f; printf '%s\n' $roots)" ;;  # whitespace-separated → one root per line
     esac
     while IFS= read -r root; do
-        [ -n "$root" ] && [ -d "$root" ] || continue
+        [ -n "$root" ] || continue
+        case "$root" in
+            '~')  root="$HOME" ;;
+            '~/'*) root="$HOME/${root#'~/'}" ;;
+        esac
+        printf '%s\n' "$root"
+    done <<< "$roots"
+}
+
+# Discover git repos under the configured roots (one repo path per line). A root that
+# is not an absolute path is skipped: it would resolve against whatever the cwd is.
+gn_discover_repos() {  # gn_discover_repos [roots...]
+    local root
+    while IFS= read -r root; do
+        case "$root" in /*) ;; *) continue ;; esac
+        [ -d "$root" ] || continue
         # Match `.git` DIRECTORIES only — i.e. standard working clones. Deliberately out
         # of scope: linked worktrees and submodules (where `.git` is a gitdir: pointer
         # FILE) and bare repos (no `.git` at all). Reasons: a worktree shares its parent's
         # object store, so running `git log` in both would double-count every shared commit
         # (collect-local/heatmap lack --all anyway); bare repos are usually serving mirrors,
         # not where you author commits. Point --repos at a specific checkout to override.
-        find "$root" -maxdepth 3 -type d -name .git -prune 2>/dev/null \
+        # -H follows the root itself when it is a symlink (find never descends into a
+        # symlink otherwise, so a linked root found nothing); links below stay unfollowed.
+        find -H "$root" -maxdepth 3 -type d -name .git -prune 2>/dev/null \
             | while IFS= read -r g; do dirname "$g"; done
-    done < <(printf '%s\n' "$list") | sort -u
+    done < <(gn_split_roots "$@") | sort -u
+}
+
+# The checkout that stands for the repo at <toplevel>: the path itself, or - for a
+# LINKED worktree - the main checkout it belongs to. Discovery scans main checkouts
+# only (above), so the repo we stand in has to name that same checkout: scanning the
+# worktree in its place shows the worktree HEAD alone, under the worktree folder name,
+# and drops what the main checkout committed since. The rule is the shape of the common
+# git dir: <dir>/.git makes <dir> the main checkout. Any other shape (a bare repo.git
+# with worktrees, a separate git dir, a submodule) and a git without --path-format (it
+# echoes the flag back) leave the path as it is.
+gn_main_checkout() {  # gn_main_checkout <toplevel>
+    local top="${1:-}" common='' gitdir=''
+    if [ -n "$top" ]; then
+        { IFS= read -r common; IFS= read -r gitdir; } \
+            < <(git -C "$top" rev-parse --path-format=absolute --git-common-dir --git-dir 2>/dev/null)
+        case "$common" in
+            /*/.git) [ "$gitdir" != "$common" ] && [ -d "${common%/.git}" ] && top="${common%/.git}" ;;
+        esac
+    fi
+    printf '%s\n' "$top"
+}
+
+# The last <k> path components of <path> into <outvar>, joined with "/". Empty
+# components (a doubled or trailing slash) do not count. _GN_TAIL_SPENT is 1 when no
+# component is left beyond them, so a longer tail would read the same.
+_gn_tail_v() {  # _gn_tail_v <outvar> <path> <k>
+    local __s="$2" __t="" __c __n=0
+    while [ "$__n" -lt "$3" ]; do
+        __s="${__s%"${__s##*[!/]}"}"            # drop trailing slashes
+        [ -n "$__s" ] || break
+        __c="${__s##*/}"
+        if [ "$__c" = "$__s" ]; then __s=""; else __s="${__s%/*}"; fi
+        __t="$__c${__t:+/$__t}"; __n=$(( __n + 1 ))
+    done
+    __s="${__s%"${__s##*[!/]}"}"
+    _GN_TAIL_SPENT=0; [ -n "$__s" ] || _GN_TAIL_SPENT=1
+    printf -v "$1" '%s' "$__t"
+}
+
+# The display name of every local repo path, into the global map GN_REPO_NAME (path ->
+# name). A repo is named by its directory basename, but two different paths with the
+# same basename (~/work/api, ~/oss/api) must not merge into one desk: such a group is
+# named parent/name, and while two names in the group are still equal the whole group
+# takes one more leading component (x/a/api, y/a/api). A basename that is unique in the
+# list stays the plain basename, so a list without a collision names exactly as before.
+# The names depend only on the set of paths, never on their order: every caller handed
+# the same list (do_collect gives one list to both collectors) arrives at the same
+# names. Pure parameter expansion, no fork, so a collector pays nothing per repo. Call
+# it directly, never inside $( ), or the map stays in the subshell.
+gn_repo_names() {  # gn_repo_names <path>...
+    declare -gA GN_REPO_NAME=()
+    local -A base=() cnt=() grp=() seen=()
+    local -a gp=() ids=() nm=()
+    local p b i k t dup spent IFS=' '
+    for p in "$@"; do
+        [ -n "$p" ] || continue
+        [ -n "${base[$p]+x}" ] && continue
+        b="${p%"${p##*[!/]}"}"; b="${b##*/}"; [ -n "$b" ] || b=/   # basename, fork-free
+        base[$p]="$b"; cnt[$b]=$(( ${cnt[$b]:-0} + 1 ))
+        GN_REPO_NAME[$p]="$b"
+    done
+    for p in "${!base[@]}"; do
+        b="${base[$p]}"
+        [ "${cnt[$b]}" -gt 1 ] || continue
+        grp[$b]+="${grp[$b]:+ }${#gp[@]}"; gp+=("$p")
+    done
+    for b in "${!grp[@]}"; do
+        ids=( ${grp[$b]} )
+        k=1
+        while :; do
+            k=$(( k + 1 )); seen=(); dup=0; spent=1
+            for i in "${ids[@]}"; do
+                _gn_tail_v t "${gp[i]}" "$k"
+                [ "$_GN_TAIL_SPENT" = 1 ] || spent=0
+                [ -n "$t" ] || t="$b"
+                nm[i]="$t"
+                [ -n "${seen[$t]+x}" ] && dup=1
+                seen[$t]=1
+            done
+            # Distinct, or every path is spent (two spellings of one path stay equal).
+            if [ "$dup" = 0 ] || [ "$spent" = 1 ]; then break; fi
+        done
+        for i in "${ids[@]}"; do GN_REPO_NAME[${gp[i]}]="${nm[i]}"; done
+    done
 }
 
 # Map a file extension to a coarse language class. Used by aggregate via jq, but
@@ -463,10 +756,11 @@ gn_color_init() {  # gn_color_init <0|1 want-color> [theme] [force]
 }
 
 # Emit / reset the OSC 10/11 terminal foreground+background a theme requested via
-# GN_TERM_FG/GN_TERM_BG. Only the interactive reader (which owns the screen and resets
-# on exit) calls these — never a one-shot render — so the terminal's default surface is
-# never changed permanently. gn_term_surface_apply re-reads the globals each call, so a
-# live `t` switch into or out of a paper theme just re-emits or clears.
+# GN_TERM_FG/GN_TERM_BG. Only the full-screen views that own the screen and reset on
+# exit (the reader, the live channel) call these — never a one-shot render — so the
+# terminal's default surface is never changed permanently. gn_term_surface_apply
+# re-reads the globals each call, so a live theme switch into or out of a paper theme
+# just re-emits or clears.
 gn_term_surface_apply() {
     [ -n "${GN_TERM_BG:-}" ] && printf '\033]11;%s\033\\' "$GN_TERM_BG"
     [ -n "${GN_TERM_FG:-}" ] && printf '\033]10;%s\033\\' "$GN_TERM_FG"

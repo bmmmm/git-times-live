@@ -14,16 +14,18 @@ gn_term_size() {
     local s l c
     # Test/debug override: GIT_TIMES_LINES / GIT_TIMES_COLS pin the window so layout
     # edge cases (the live feed height, footer wrap) stay deterministic regardless of
-    # the controlling tty. Either may be set alone; a non-numeric value is ignored and
-    # that dimension is probed for real.
-    l="${GIT_TIMES_LINES:-}"; case "$l" in ''|*[!0-9]*) l="" ;; esac
-    c="${GIT_TIMES_COLS:-}";  case "$c" in ''|*[!0-9]*) c="" ;; esac
+    # the controlling tty. Either may be set alone; a non-numeric or zero value is ignored
+    # (a 0-sized window is no answer) and that dimension is probed for real.
+    # gn_uint rules (base 10, 10 digits at most) and a 10000 ceiling (0 still means "probe for real"): 080 is eighty, not an
+    # octal error, and a 20-digit width cannot make a rule loop for hours.
+    _gn_uint_to l "${GIT_TIMES_LINES:-}" "" "" 10000 || true; [ "${l:-0}" -gt 0 ] || l=""
+    _gn_uint_to c "${GIT_TIMES_COLS:-}" "" "" 10000 || true;  [ "${c:-0}" -gt 0 ] || c=""
     if [ -z "$l" ] || [ -z "$c" ]; then
         # Group-redirect so the *shell's* failed-open error for </dev/tty (cron, no
         # controlling tty) is suppressed too — a bare `2>/dev/null` only silences stty.
         s="$( { stty size </dev/tty; } 2>/dev/null )"   # "rows cols", empty without a tty
-        [ -z "$l" ] && { l="${s%% *}"; case "$l" in ''|*[!0-9]*) l="$( { tput lines 2>/dev/null || echo 24; } )" ;; esac; }
-        [ -z "$c" ] && { c="${s##* }"; case "$c" in ''|*[!0-9]*) c="$( { tput cols  2>/dev/null || echo 80; } )" ;; esac; }
+        [ -z "$l" ] && { _gn_uint_to l "${s%% *}" "" "" 10000 || true; [ "${l:-0}" -gt 0 ] || l="$( { tput lines 2>/dev/null || echo 24; } )"; }
+        [ -z "$c" ] && { _gn_uint_to c "${s##* }" "" "" 10000 || true; [ "${c:-0}" -gt 0 ] || c="$( { tput cols  2>/dev/null || echo 80; } )"; }
     fi
     printf '%s %s' "$l" "$c"
 }
@@ -109,17 +111,27 @@ _gn_zerowidth() {  # _gn_zerowidth <codepoint>
 
 # Double-width (East-Asian Wide / Fullwidth) and emoji code points → 2 columns.
 # Ranges per Kuhn's wide table plus the modern emoji blocks (which terminals — incl.
-# Ghostty — render double-width). Returns success (0) when <cp> is double-width.
+# Ghostty — render double-width). The BMP block holds only the East-Asian-Width=W emoji
+# (231A-2B55, e.g. ⌚ ⚡ ✅ ⭐), not the narrow text-style symbols beside them (⚠ ✔).
+# Returns success (0) when <cp> is double-width.
 _gn_wide() {  # _gn_wide <codepoint>
     local cp=$1
     (( (cp>=0x1100 && cp<=0x115F) || cp==0x2329 || cp==0x232A || \
+       (cp>=0x231A && cp<=0x231B) || (cp>=0x23E9 && cp<=0x23EC) || cp==0x23F0 || cp==0x23F3 || \
+       (cp>=0x25FD && cp<=0x25FE) || (cp>=0x2614 && cp<=0x2615) || (cp>=0x2648 && cp<=0x2653) || \
+       cp==0x267F || cp==0x2693 || cp==0x26A1 || (cp>=0x26AA && cp<=0x26AB) || \
+       (cp>=0x26BD && cp<=0x26BE) || (cp>=0x26C4 && cp<=0x26C5) || cp==0x26CE || cp==0x26D4 || \
+       cp==0x26EA || (cp>=0x26F2 && cp<=0x26F3) || cp==0x26F5 || cp==0x26FA || cp==0x26FD || \
+       cp==0x2705 || (cp>=0x270A && cp<=0x270B) || cp==0x2728 || cp==0x274C || cp==0x274E || \
+       (cp>=0x2753 && cp<=0x2755) || cp==0x2757 || (cp>=0x2795 && cp<=0x2797) || cp==0x27B0 || \
+       cp==0x27BF || (cp>=0x2B1B && cp<=0x2B1C) || cp==0x2B50 || cp==0x2B55 || \
        (cp>=0x2E80 && cp<=0x303E) || (cp>=0x3041 && cp<=0x33FF) || \
        (cp>=0x3400 && cp<=0x4DBF) || (cp>=0x4E00 && cp<=0x9FFF) || \
        (cp>=0xA000 && cp<=0xA4CF) || (cp>=0xAC00 && cp<=0xD7A3) || \
        (cp>=0xF900 && cp<=0xFAFF) || (cp>=0xFE10 && cp<=0xFE19) || \
        (cp>=0xFE30 && cp<=0xFE6F) || (cp>=0xFF00 && cp<=0xFF60) || \
        (cp>=0xFFE0 && cp<=0xFFE6) || (cp>=0x1F300 && cp<=0x1F6FF) || \
-       (cp>=0x1F900 && cp<=0x1F9FF) || (cp>=0x1FA70 && cp<=0x1FAFF) || \
+       (cp>=0x1F7E0 && cp<=0x1F7EB) || (cp>=0x1F900 && cp<=0x1F9FF) || (cp>=0x1FA70 && cp<=0x1FAFF) || \
        (cp>=0x20000 && cp<=0x3FFFD) ))
 }
 

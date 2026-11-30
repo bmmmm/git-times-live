@@ -43,8 +43,9 @@ DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 . "$GN_LIB_DIR/live.sh"
 
 # Globals live_broadcast() reads from the dispatch scope (see lib/live.sh header).
-# Mirror the names + defaults the git-times entrypoint sets in parse_opts.
-TF=7d; SCOPE=both; AUTHORS=""; NOW=""; WIDTH=0; HIGHLIGHT=""; THEME=""; WANT_COLOR=1
+# Mirror the names + defaults the git-times entrypoint sets in parse_opts — AUTHORS
+# starts from the configured GIT_TIMES_AUTHORS (set by gittimes-lib.sh, .env-backed).
+TF=7d; SCOPE=both; AUTHORS="$GIT_TIMES_AUTHORS"; NOW=""; WIDTH=0; HIGHLIGHT=""; THEME=""; WANT_COLOR=1
 
 usage() {
     cat <<'EOF'
@@ -53,8 +54,9 @@ git-times-live — live broadcast channel for your git activity
 Usage: git-times-live [options]
 
 Options:
-  --scope local|remote|both   data sources (default: both; "forgejo" = remote alias)
-  --authors <regex|@me>       only matching commit authors (@me = the repo identity)
+  --scope local|remote|both   data sources (default: both)
+  --authors <regex|@me>       only matching commit authors (@me = the repo identity;
+                              default: GIT_TIMES_AUTHORS, empty = everyone)
   --mine                      shorthand for --authors @me
   --theme <name>              accent palette (neon|dracula|gruvbox|matrix|miami|tokyo|ember|uwu|mono)
   --highlight on|off          accent repo headings + commit-type dots
@@ -116,10 +118,10 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --scope)
             gn_need_val "$1" $#
-            SCOPE="${2:-both}"; [ "$SCOPE" = forgejo ] && SCOPE=remote
+            SCOPE="${2:-both}"
             case "$SCOPE" in
                 local|remote|both) ;;
-                *) printf 'git-times-live: unknown --scope %q (use: local | remote | both; "forgejo" = remote).\n' "$SCOPE" >&2; exit 2 ;;
+                *) printf 'git-times-live: unknown --scope %q (use: local | remote | both).\n' "$SCOPE" >&2; exit 2 ;;
             esac
             shift 2 ;;
         --authors)   gn_need_val "$1" $#; AUTHORS="${2:-}"; shift 2 ;;

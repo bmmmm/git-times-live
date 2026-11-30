@@ -19,13 +19,27 @@ gn_human() {  # gn_human <n>
 }
 
 # Relative time from an epoch to a reference "now": "now", "5m", "2h", "3d".
+# Prints nothing for a non-numeric argument: both feed `$(( ))`, where bash would
+# evaluate a string such as `x[$(cmd)]` (snapshot text is not trusted).
 gn_ago() {  # gn_ago <ts> <now>
     local ts="${1:-0}" now="${2:-0}" d
+    case "$ts$now" in *[!0-9]*) return 0 ;; esac
     d=$(( now - ts )); [ "$d" -lt 0 ] && d=0
     if   [ "$d" -lt 60 ]    ; then printf 'now'
     elif [ "$d" -lt 3600 ]  ; then printf '%dm' "$(( d/60 ))"
     elif [ "$d" -lt 86400 ] ; then printf '%dh' "$(( d/3600 ))"
     else printf '%dd' "$(( d/86400 ))"; fi
+}
+
+# gn_ago as a phrase: "5m ago", "3d ago" — but a bare "now", never "now ago".
+gn_ago_phrase() {  # gn_ago_phrase <ts> <now>
+    local a; a="$(gn_ago "$1" "$2")"
+    case "$a" in ''|now) printf '%s' "$a" ;; *) printf '%s ago' "$a" ;; esac
+}
+
+# A count with its noun in the right number: "1 commit", "0 commits", "3 commits".
+gn_plural() {  # gn_plural <n> <singular> <plural>
+    if [ "$1" = 1 ]; then printf '%s %s' "$1" "$2"; else printf '%s %s' "$1" "$3"; fi
 }
 
 # Unicode sparkline from integer args: gn_spark 0 2 5 9 1 → ▁▂▅█▁
@@ -76,7 +90,9 @@ gn_shade_level() {  # gn_shade_level <outvar> <count> <peak>
 # ── render line helpers (shared by the front page, story and activity map) ────
 # A run of <n> copies of <ch> (default the box rule ─): margins, fills, dividers.
 # Clamps a negative count to 0.
-hr() { local n="$1" ch="${2:-─}" i s=""; [ "$n" -lt 0 ] && n=0; for ((i=0;i<n;i++)); do s="$s$ch"; done; printf '%s' "$s"; }
+# The count goes through gn_uint (base 10, 10 digits at most) with a 10000 ceiling: a negative or
+# non-numeric count is an empty run, a 20-digit one no longer loops for hours.
+hr() { local n i s="" ch="${2:-─}"; _gn_uint_to n "${1:-}" 0 0 10000 || true; for ((i=0;i<n;i++)); do s="$s$ch"; done; printf '%s' "$s"; }
 
 # Forge identity — display name, two-letter tag and accent colour for a source
 # id (magenta Forgejo, blue GitHub, yellow GitLab; cyan for anything else). Shared
@@ -86,13 +102,15 @@ gn_forge_tag()  { case "$1" in forgejo) printf FJ;; github) printf GH;; gitlab) 
 gn_forge_col()  { case "$1" in forgejo) printf '%s' "$GN_MAG";; github) printf '%s' "$GN_BLU";; gitlab) printf '%s' "$GN_YEL";; *) printf '%s' "$GN_CYN";; esac; }
 
 # Resolve the content column: explicit width if positive, else fit the terminal,
-# clamped to [62, GIT_TIMES_MAX_WIDTH]. Non-numeric input falls back to auto-fit
-# (rather than crashing the arithmetic that follows under set -u).
+# clamped to [62, GIT_TIMES_MAX_WIDTH]. Non-numeric or oversized input (11+ digits)
+# falls back to auto-fit (rather than crashing the arithmetic that follows under set -u);
+# a leading zero is read as base 10, and nothing exceeds 10000 columns.
 gn_width() {  # gn_width <requested>
-    local w="${1:-0}"
-    case "$w" in ''|*[!0-9]*) w=0 ;; esac
+    local w mx
+    _gn_uint_to w "${1:-0}" 0 0 10000 || true
+    _gn_uint_to mx "${GIT_TIMES_MAX_WIDTH:-}" 140 0 10000 || true
     [ "$w" -le 0 ] && w="$(gn_term_cols)"
-    [ "$w" -gt "$GIT_TIMES_MAX_WIDTH" ] && w="$GIT_TIMES_MAX_WIDTH"
+    [ "$w" -gt "$mx" ] && w="$mx"
     [ "$w" -lt 62 ] && w=62
     printf '%s' "$w"
 }
@@ -186,10 +204,12 @@ EOF
 # snapshot groups the carried commits by day instead. Caller declares CNT.
 gn_load_daycount() {  # gn_load_daycount <snapshot> [fallback]
     local d n
-    while IFS=$'\t' read -r d n; do [ -n "$d" ] && CNT["$d"]="$n"; done < <(
+    # Every count is digit-checked here, at the load (gn_uint: base 10, garbage → 0): the
+    # consumers do arithmetic on CNT, and bash evaluates a string such as a[$(cmd)] as code.
+    while IFS=$'\t' read -r d n; do [ -n "$d" ] && { _gn_uint_to n "$n" 0 || true; CNT["$d"]="$n"; }; done < <(
         jq -r '.heatmap[]? | "\(.date)\t\(.count)"' "$1" 2>/dev/null)
     if [ "${2:-}" = fallback ] && [ "${#CNT[@]}" -eq 0 ]; then
-        while IFS=$'\t' read -r d n; do [ -n "$d" ] && CNT["$d"]="$n"; done < <(
+        while IFS=$'\t' read -r d n; do [ -n "$d" ] && { _gn_uint_to n "$n" 0 || true; CNT["$d"]="$n"; }; done < <(
             jq -r '(.commits // []) | group_by(.date)[] | "\(.[0].date)\t\(length)"' "$1" 2>/dev/null)
     fi
     return 0

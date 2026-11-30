@@ -35,15 +35,22 @@
 # here, and only while enabled: the usage collect runs ASYNC on its own cadence
 # (like the forge poll), so the clock never stalls, and when the module is off NO jq
 # ever runs — the channel stays pure git. Fail-soft: no jq or no transcripts → the
-# columns simply stay blank, never an error.
+# columns simply stay blank, never an error. The desk is SUBORDINATE to the A.I.-desk
+# master config: GIT_TIMES_USAGE=off (or claude missing from GIT_TIMES_USAGE_SOURCES)
+# keeps it dark — env, resume and the t key alike (t is a dead key then; doctor
+# names that state).
 #
 # The churn column is a SEPARATE optional module (off by default, the `c` key or
 # GIT_TIMES_LIVE_CHURN), independent of the A.I. desk: a cyan "Δchurn" showing that
 # commit's own lines touched (adds+dels) — the one PER-COMMIT figure on the row,
 # exact and pure git (no jq), captured once at poll. Each desk/churn block is toggled
 # on its own; the feed body width tracks whichever blocks are showing. When a block is
-# on, a color-matched header row labels the active columns (the legend).
-# Reads the parse_opts globals in scope: TF, SCOPE, AUTHORS, NOW, WIDTH, the GN_*
+# on, a color-matched header row labels the active columns (the legend). On a channel
+# too narrow for a toggled-on column plus a readable headline, the column FOLDS (desk
+# first — it is the widest — then churn; legend and rows together) instead of wrapping
+# every row past CW and corrupting the fixed-height frame; the toggle itself and the
+# data collection stay, so widening the terminal brings it straight back, filled.
+# Reads the parse_opts globals in scope: SCOPE, AUTHORS, WIDTH, the GN_*
 # palette (gn_color_init, called by the dispatch) and everything gittimes-lib.sh
 # provides — bash dynamic scoping, the house pattern, like reader.sh.
 
@@ -54,8 +61,11 @@ live_broadcast() {
     LV_LOOKBACK="${GIT_TIMES_LIVE_LOOKBACK:-86400}"; case "$LV_LOOKBACK" in ''|*[!0-9]*) LV_LOOKBACK=86400 ;; esac
     LV_FLASH="${GIT_TIMES_LIVE_FLASH:-6}";         case "$LV_FLASH" in ''|*[!0-9]*) LV_FLASH=6 ;; esac
     LV_FEEDMAX="${GIT_TIMES_LIVE_FEED_MAX:-60}";   case "$LV_FEEDMAX" in ''|*[!0-9]*) LV_FEEDMAX=60 ;; esac
-    # The tick feeds `read -t` straight — refuse anything but a plain decimal.
+    # The tick feeds `read -t` straight — refuse anything but a plain decimal. An
+    # all-zero value (0, 0.0, 00) is refused too: `read -t 0` only polls, so no key
+    # waiting read as end of input and the channel quit after its first frame.
     LV_TICK="${GIT_TIMES_LIVE_TICK:-0.25}";        case "$LV_TICK" in ''|.|*[!0-9.]*|*.*.*) LV_TICK=0.25 ;; esac
+    case "${LV_TICK//[0.]/}" in '') LV_TICK=0.25 ;; esac
     local LV_REMOTE_INTERVAL
     LV_REMOTE_INTERVAL="${GIT_TIMES_LIVE_REMOTE_INTERVAL:-90}"; case "$LV_REMOTE_INTERVAL" in ''|*[!0-9]*) LV_REMOTE_INTERVAL=90 ;; esac
     # The lower-third marquee (the only ever-present motion) is off by default for a
@@ -81,6 +91,24 @@ live_broadcast() {
             esac
         done < "$LV_STATE_FILE"
     fi
+    # What _live_state_save writes back: the values the user DELIBERATELY set — the
+    # loaded file values, updated by a t/c keypress. Kept separate from the effective
+    # LV_TOKENS/LV_CHURN_ON so a per-launch env override (which shapes the effective
+    # value) can never bleed into the persisted state via an unrelated toggle: pressing
+    # c under GIT_TIMES_LIVE_TOKENS=on must not silently persist tokens=1. Empty = the
+    # user never chose — the save skips that field.
+    local LV_TOK_PERSIST="$_lv_seen_tokens" LV_CHURN_PERSIST="$_lv_seen_churn"
+
+    # The A.I. desk is subordinate to the A.I.-desk master config: GIT_TIMES_USAGE=off
+    # hard-disables usage tracking everywhere (collect, reader U, doctor) and the live
+    # column must not bypass it; the claude adapter is the only source this panel
+    # reads, so it also stays dark when claude is not among GIT_TIMES_USAGE_SOURCES.
+    # Defined before first use below (function defs later in the body do not exist yet
+    # when this startup code runs).
+    _live_usage_allowed() {
+        [ "${GIT_TIMES_USAGE:-on}" != off ] || return 1
+        case ",${GIT_TIMES_USAGE_SOURCES:-claude}," in *,claude,*) ;; *) return 1 ;; esac
+    }
 
     # The A.I. desk (inline per-repo assistant tokens) is an opt-in module, off by
     # default — it is the only jq consumer and not every channel wants it. t toggles
@@ -91,6 +119,7 @@ live_broadcast() {
     if [ -n "${GIT_TIMES_LIVE_TOKENS:-}" ]; then
         case "$GIT_TIMES_LIVE_TOKENS" in 1|on|true|yes) LV_TOKENS=1 ;; esac
     elif [ "$_lv_seen_tokens" = 1 ]; then LV_TOKENS=1; fi
+    _live_usage_allowed || LV_TOKENS=0   # the master toggle wins over env and resume alike
     local LV_TOKENS_INTERVAL
     LV_TOKENS_INTERVAL="${GIT_TIMES_LIVE_TOKENS_INTERVAL:-60}"; case "$LV_TOKENS_INTERVAL" in ''|*[!0-9]*) LV_TOKENS_INTERVAL=60 ;; esac
     # The churn column (inline per-commit Δ lines touched) is its OWN opt-in module,
@@ -135,6 +164,10 @@ live_broadcast() {
     # they are built once per state change (poll/pause/resize/flash flip) instead of every
     # heartbeat — LV_CHROME_DIRTY marks them stale. This keeps the per-tick frame fork-free.
     local LV_FLASHON=0 LV_CHROME_DIRTY=1 LV_BANNER_INNER="" LV_BANNER_SP="" LV_BANNER_COL="" LV_BANNER_TAG="" LV_STATUS="" LV_MAST_L="" LV_MAST_GAP="" LV_COLHEAD=""
+    # What the frame actually renders for the optional columns: the toggles, degraded
+    # by _live_geometry when the channel is too narrow for them (columns fold, toggles
+    # and data collection stay). Recomputed on every geometry pass.
+    local LV_TOK_SHOW=0 LV_CHURN_SHOW=0
 
     # Persist the live toggle states (A.I. desk + churn) so the next launch resumes
     # them. Called from the t/c handlers right after a flip — cheap and rare (a user
@@ -144,7 +177,18 @@ live_broadcast() {
     _live_state_save() {
         local dir="${LV_STATE_FILE%/*}"
         [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || return 0
-        printf 'tokens=%s\nchurn=%s\n' "$LV_TOKENS" "$LV_CHURN_ON" > "$LV_STATE_FILE" 2>/dev/null || return 0
+        # Only fields the user deliberately chose (the *_PERSIST shadows) are written —
+        # never the effective values, which may carry a per-launch env override that
+        # must stay launch-only (pressing c under GIT_TIMES_LIVE_TOKENS=on would
+        # otherwise persist tokens=1 the user never toggled).
+        # stderr FIRST: redirections apply left to right, so `> file 2>/dev/null`
+        # prints the open failure to the live frame before stderr is silenced —
+        # an unwritable state file must lose persistence quietly, never corrupt
+        # the fixed-height TUI with a shell error line.
+        {
+            [ -n "$LV_TOK_PERSIST" ]   && printf 'tokens=%s\n' "$LV_TOK_PERSIST"
+            [ -n "$LV_CHURN_PERSIST" ] && printf 'churn=%s\n'  "$LV_CHURN_PERSIST"
+        } 2>/dev/null > "$LV_STATE_FILE" || return 0
     }
 
     # ── geometry: fill the terminal, cap the column, cache the pad + rule ──────
@@ -172,8 +216,27 @@ live_broadcast() {
         # column shifts the feed height by exactly that one header row, never by the columns.
         local chrome=5
         [ "$LV_MARQUEE" = 1 ] && chrome=$(( chrome + 1 ))
-        # the column-header legend costs one row, shown only when a desk/churn column is on
-        if [ "$LV_TOKENS" = 1 ] || [ "$LV_CHURN_ON" = 1 ]; then chrome=$(( chrome + 1 )); fi
+        # Narrow-channel degradation for the optional columns: a feed row spends 23 base
+        # cols before the desk (+15) / churn (+6) segments and the headline. On a channel
+        # too narrow for that sum plus a readable headline (>=10 cols), a toggled-on
+        # column would push every row past CW — the row wraps and corrupts the
+        # fixed-height frame. So the SHOW flags (what the legend, the chrome row and the
+        # feed rows actually render) degrade with CW while the toggles themselves stay
+        # untouched: the A.I. desk (widest) folds first, churn second, and a later
+        # resize wide again brings them straight back. Data collection stays keyed to
+        # the toggle (LV_TOKENS), so a widened channel shows values immediately.
+        LV_TOK_SHOW="$LV_TOKENS"; LV_CHURN_SHOW="$LV_CHURN_ON"
+        local colw=0
+        [ "$LV_TOK_SHOW" = 1 ]   && colw=$(( colw + 15 ))
+        [ "$LV_CHURN_SHOW" = 1 ] && colw=$(( colw + 6 ))
+        if [ "$(( 23 + colw + 10 ))" -gt "$CW" ] && [ "$LV_TOK_SHOW" = 1 ]; then
+            LV_TOK_SHOW=0; colw=$(( colw - 15 ))
+        fi
+        if [ "$(( 23 + colw + 10 ))" -gt "$CW" ] && [ "$LV_CHURN_SHOW" = 1 ]; then
+            LV_CHURN_SHOW=0
+        fi
+        # the column-header legend costs one row, shown only when a desk/churn column fits
+        if [ "$LV_TOK_SHOW" = 1 ] || [ "$LV_CHURN_SHOW" = 1 ]; then chrome=$(( chrome + 1 )); fi
         BODY=$(( LINES - chrome )); [ "$BODY" -lt 1 ] && BODY=1
         printf -v PADS '%*s' "$PAD" ''
         printf -v HRULE '%*s' "$CW" ''; HRULE="${HRULE// /─}"
@@ -192,31 +255,42 @@ live_broadcast() {
         # Column-header legend: CW- and toggle-dependent (not feed-dependent), so rebuild
         # it here on resize/toggle, cached in LV_COLHEAD. Empty when no desk/churn column
         # is on, so _live_frame paints no header row (and chrome above reserved none).
-        if [ "$LV_TOKENS" = 1 ] || [ "$LV_CHURN_ON" = 1 ]; then _live_colhead_v LV_COLHEAD; else LV_COLHEAD=""; fi
+        if [ "$LV_TOK_SHOW" = 1 ] || [ "$LV_CHURN_SHOW" = 1 ]; then _live_colhead_v LV_COLHEAD; else LV_COLHEAD=""; fi
     }
 
     # ── repo discovery (once at start; +cwd, deduped — same set collect scans) ──
+    # Deduped on repo identity exactly like do_collect (the absolute common git dir,
+    # cwd repo first): a symlinked root reaches the cwd repo under a second spelling,
+    # and the names below would then label that one repo as two twins. The labels come
+    # from gn_repo_names over the whole list, so they match the collected snapshot.
+    # A linked worktree as the cwd is its main checkout here too (gn_main_checkout).
     _live_discover() {
-        local pin_top
-        pin_top="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
-        mapfile -t LV_REPOS < <( { gn_discover_repos; [ -n "$pin_top" ] && printf '%s\n' "$pin_top"; } \
-                                 | awk 'NF && !seen[$0]++')
+        local pin_top rp rkey
+        local -A seen_repo=()
+        pin_top="$(gn_main_checkout "$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)")"
+        LV_REPOS=()
+        while IFS= read -r rp; do
+            [ -n "$rp" ] || continue
+            rkey="$(git -C "$rp" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || rkey=''
+            case "$rkey" in /*) ;; *) rkey="$rp" ;; esac   # a git without --path-format echoes the flag back
+            [ -n "${seen_repo[$rkey]+x}" ] && continue
+            seen_repo[$rkey]=1; LV_REPOS+=("$rp")
+        done < <( [ -n "$pin_top" ] && printf '%s\n' "$pin_top"; gn_discover_repos )
+        gn_repo_names ${LV_REPOS[@]+"${LV_REPOS[@]}"}
     }
 
     # ── conventional-commit type off a subject ("feat(x): y" → "feat") into <outvar> ─
-    # Strips the breaking-change ! and lowercases like aggregate.sh, so feat!: and Fix:
-    # get the same accent on the wire as on the front page. An out-var (printf -v), so the
-    # backfill loop pays no subshell per commit.
+    # The front page rule, literally: GN_COMMIT_RE (gittimes-lib.sh) is the one pattern
+    # aggregate.sh matches in jq; group 1 is the type, lowercased and accepted only when
+    # it is one of GN_COMMIT_TYPES, so feat!: and Fix: get the same accent on the wire
+    # as on the front page. An out-var (printf -v), so the backfill loop pays no
+    # subshell per commit ([[ =~ ]] is a builtin).
     _live_type_v() {  # _live_type_v <outvar> <subject>
-        local __ov="$1" s="$2" head=""
-        case "$s" in
-            *:\ *) head="${s%%:*}"; head="${head%%(*}"; head="${head## }"; head="${head%% }"
-                   head="${head%!}"; head="${head,,}"
-                   case "$head" in
-                       feat|fix|docs|refactor|perf|test|ci|build|style|chore|revert) ;;
-                       *) head="" ;;
-                   esac ;;
-        esac
+        local __ov="$1" head=""
+        if [[ $2 =~ $GN_COMMIT_RE ]]; then
+            head="${BASH_REMATCH[1],,}"
+            case " $GN_COMMIT_TYPES " in *" $head "*) ;; *) head="" ;; esac
+        fi
         printf -v "$__ov" '%s' "$head"
     }
 
@@ -278,13 +352,15 @@ live_broadcast() {
     # also gets its churn captured once (_live_churn_capture) — the lone place that
     # diff-stats a commit, deliberately off the per-tick render path.
     _live_poll_local() {  # _live_poll_local <since-epoch>
-        local since="$1" repo name author sha ct subj key ctype
+        local since="$1" repo name sha ct subj key ctype
         local -a added=()
         for repo in "${LV_REPOS[@]}"; do
             [ -d "$repo" ] || continue
             git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || continue
-            name="$(basename "$repo")"
-            author="$(gn_repo_author "$repo" "${AUTHORS:-}")"
+            name="${GN_REPO_NAME[$repo]}"   # basename, or parent/name for a twin (_live_discover)
+            # The --authors filter as git arguments (see gn_author_opts); fills
+            # GN_AUTHOR_GIT_OPTS / GN_AUTHOR_LOG_OPTS, so never call it inside $( ).
+            gn_author_opts "$repo" "${AUTHORS:-}"
             while IFS="$GN_US" read -r sha ct subj; do
                 [ -n "$sha" ] || continue
                 key="c:$sha"
@@ -294,8 +370,8 @@ live_broadcast() {
                 _live_type_v ctype "$subj"
                 LV_FEED+=("${ct}${GN_US}commit${GN_US}${name}${GN_US}${ctype}${GN_US}${subj}${GN_US}${key}")
                 added+=("$key")
-            done < <(git -C "$repo" log --no-merges --since="@$since" \
-                        ${author:+--author="$author"} \
+            done < <(git "${GN_AUTHOR_GIT_OPTS[@]}" -C "$repo" \
+                        log "${GN_AUTHOR_LOG_OPTS[@]}" --no-merges --since="@$since" \
                         --pretty="tformat:%H${GN_US}%ct${GN_US}%s" 2>/dev/null)
         done
         _live_feed_sort ${added[@]+"${added[@]}"}
@@ -382,20 +458,26 @@ live_broadcast() {
     # only index cache → an empty desk, never an error.
     _live_tokens_start() {  # _live_tokens_start <since-epoch> <until-epoch>
         [ "$LV_TOKENS" = 1 ] || return 1
+        _live_usage_allowed || return 1                # the usage master toggle wins (belt to the startup/handler gates)
         [ -n "$LV_TOK_PID" ] && return 1               # one collect in flight at a time
         command -v jq >/dev/null 2>&1 || return 1      # no jq → the desk simply stays quiet
         LV_TOK_PF="$(mktemp "${TMPDIR:-/tmp}/gt-live-tok.XXXXXX" 2>/dev/null)" || { LV_TOK_PF=""; return 1; }
         # The jq carries no apostrophe in any comment (there are none) — the bash
         # single-quote trap. Sum input+output per repo (matching the reader desk
         # "tokens" metric), drop zero-weight repos, order busiest first.
+        # A first index still building in the background answers indexing:true with
+        # no buckets: emit the lone __indexing__ row so the reap does not freeze an
+        # empty session baseline (every repo would then read its whole 24h as growth).
         ( bash "$GN_LIB_DIR/collect-usage-claude.sh" --since "$1" --until "$2" 2>/dev/null \
             | jq -r --arg us "$GN_US" '
+                if (.indexing // false) then "__indexing__" else
                 (.buckets // [])
                 | group_by(.repo)
                 | map({repo:.[0].repo, t:(map((.input // 0) + (.output // 0)) | add)})
                 | map(select(.t > 0))
                 | sort_by(-.t)
-                | .[] | [(.repo // "?"), (.t | tostring)] | join($us)' \
+                | .[] | [(.repo // "?"), (.t | tostring)] | join($us)
+                end' \
             > "$LV_TOK_PF" 2>/dev/null ) &
         LV_TOK_PID=$!
         return 0
@@ -411,6 +493,8 @@ live_broadcast() {
         [ -n "$LV_TOK_PF" ] && [ -s "$LV_TOK_PF" ] && mapfile -t LV_TOK_ROWS < "$LV_TOK_PF"
         [ -n "$LV_TOK_PF" ] && rm -f "$LV_TOK_PF" 2>/dev/null
         LV_TOK_PF=""
+        local tok_indexing=0
+        [ "${LV_TOK_ROWS[0]:-}" = __indexing__ ] && { tok_indexing=1; LV_TOK_ROWS=(); }
         _live_tokens_build
         # Freeze the session baseline on the FIRST real collect after the desk is enabled,
         # so the "+Δ" tag measures growth since you started watching, not the whole 24h
@@ -418,7 +502,8 @@ live_broadcast() {
         # from the toggle path over stale cached rows) — else the baseline would anchor to
         # an old, pre-enable total. _live_tokens_build computed no deltas this pass (still
         # un-baselined); the next collect is the first to show growth.
-        if [ "$LV_TOK_BASELINED" = 0 ]; then
+        # An indexing answer is no collect yet: baseline on the first real one.
+        if [ "$LV_TOK_BASELINED" = 0 ] && [ "$tok_indexing" = 0 ]; then
             local rep
             LV_TOK_BASE=()
             for rep in "${!LV_TOK_CUR[@]}"; do LV_TOK_BASE[$rep]="${LV_TOK_CUR[$rep]}"; done
@@ -494,12 +579,14 @@ live_broadcast() {
     # line is <= CW exactly like the rows it heads. Built on resize/toggle (CW- and
     # toggle-dependent, not feed-dependent), cached in LV_COLHEAD by _live_geometry.
     _live_colhead_v() {  # _live_colhead_v <outvar>
+        # Gated on the *_SHOW flags (not the raw toggles): a narrow channel folds the
+        # columns away (see _live_geometry), and the legend must match what the rows render.
         local __ov="$1" desk="" hl bmax deskw=0
-        if [ "$LV_TOKENS" = 1 ]; then
+        if [ "$LV_TOK_SHOW" = 1 ]; then
             desk+=" ${GN_B}${GN_YEL}$(printf '%6s' 'TOKENS')${GN_R} ${GN_B}${GN_GRN}$(printf '%-7s' '+GROWTH')${GN_R}"
             deskw=$(( deskw + 15 ))
         fi
-        if [ "$LV_CHURN_ON" = 1 ]; then
+        if [ "$LV_CHURN_SHOW" = 1 ]; then
             desk+=" ${GN_B}${GN_CYN}$(gn_pad 'CHURN' 5)${GN_R}"
             deskw=$(( deskw + 6 ))
         fi
@@ -519,7 +606,7 @@ live_broadcast() {
     # heartbeat). The wall clock lives in the masthead instead.
     _live_render_feed() {
         LV_BUF=()
-        local rec ts kind repo type text key tm tcol glyph rp body bmax n=0 dt dkey prevday="" desk deskw
+        local rec ts kind repo type text key tm tcol glyph rp body bmax n=0 dt dkey prevday="" desk deskw tk
         for rec in "${LV_FEED[@]}"; do
             [ "$n" -ge "$BODY" ] && break
             IFS="$GN_US" read -r ts kind repo type text key <<EOF
@@ -553,11 +640,15 @@ EOF
             #     binary commits. +6. gn_pad (not %-5s) because the leading Δ is multibyte
             #     (2 bytes, 1 column) and %-5s would pad by byte length, shifting the body.
             desk=""; deskw=0
-            if [ "$LV_TOKENS" = 1 ]; then
-                desk+=" ${GN_YEL}$(printf '%6s' "${LV_TOK_MAP[$repo]:-}")${GN_R} ${GN_GRN}$(printf '%-7s' "${LV_TOK_DELTA[$repo]:-}")${GN_R}"
+            if [ "$LV_TOK_SHOW" = 1 ]; then
+                # A usage bucket is named basename(cwd) (collect-usage-claude.sh), so a twin
+                # labelled parent/name reads the bucket of its basename: the column it showed
+                # before the twins had labels of their own.
+                tk="$repo"; [ -n "${LV_TOK_MAP[$tk]+x}" ] || tk="${repo##*/}"
+                desk+=" ${GN_YEL}$(printf '%6s' "${LV_TOK_MAP[$tk]:-}")${GN_R} ${GN_GRN}$(printf '%-7s' "${LV_TOK_DELTA[$tk]:-}")${GN_R}"
                 deskw=$(( deskw + 15 ))
             fi
-            if [ "$LV_CHURN_ON" = 1 ]; then
+            if [ "$LV_CHURN_SHOW" = 1 ]; then
                 desk+=" ${GN_CYN}$(gn_pad "${LV_CHURN[$key]:-}" 5)${GN_R}"
                 deskw=$(( deskw + 6 ))
             fi
@@ -709,7 +800,7 @@ EOF
         printf '%s' "$out"
     }
 
-    # ── cleanup: run at every exit path (the trap + the normal end below) ──────
+    # ── cleanup: run at every exit path (the EXIT trap + the normal end below) ─
     # Reap any background job, restore termios + the paper surface, show the cursor,
     # LEAVE the alt screen (restoring the user's prior terminal content). One helper so
     # the trap and the normal end can never drift; idempotent (every var ${..:-}-guarded),
@@ -726,11 +817,18 @@ EOF
     }
 
     # ── terminal setup: alt screen + hide cursor + silence echo ────────────────
-    trap '_live_cleanup; exit 0' INT TERM HUP QUIT
+    # The cleanup runs from the EXIT trap, never from the signal traps: bash re-applies
+    # the terminal mode that its own `read -s` saved AFTER a signal trap returns, which
+    # undid the stty restore there and left the shell without echo after Ctrl-C. The
+    # signal traps only exit (130 for Ctrl-C, 143 otherwise); the exit runs the cleanup.
+    trap '_live_cleanup' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP QUIT
     trap 'LV_RESIZE=1' WINCH
     printf '\033[?1049h\033[?25l'   # enter alternate screen, hide cursor
     [ -n "${GN_TERM_BG:-}" ] && gn_term_surface_apply   # paper/black surface themes (reset on exit)
-    [ -t 0 ] && { _stty_saved="$(stty -g </dev/tty 2>/dev/null)"; stty -echo </dev/tty 2>/dev/null; }
+    # -ixon: Ctrl-S / Ctrl-Q reach the keymap instead of freezing the terminal output.
+    [ -t 0 ] && { _stty_saved="$(stty -g </dev/tty 2>/dev/null)"; stty -echo -ixon </dev/tty 2>/dev/null; }
 
     # ── init: discover, paint the channel, THEN backfill ───────────────────────
     printf -v now '%(%s)T' -1
@@ -787,11 +885,13 @@ EOF
                     fi
                     [ -n "$had_pid" ] && [ -z "$LV_REMOTE_PID" ] && remote_backfill=0
                 fi
-                # A.I. desk: reap a finished usage poll regardless of pause, so a job that
-                # completes while frozen never zombies and its sentinel never leaks. The
-                # rebuilt strip simply rides the next frame — no flash, no bell (token
-                # activity is not "breaking"). The panel is independent of the feed freeze.
-                [ "$LV_TOKENS" = 1 ] && _live_tokens_reap
+                # A.I. desk: reap a finished usage poll regardless of pause AND regardless
+                # of the toggle, so a job still in flight when t switched the desk off is
+                # collected on its next tick instead of zombieing until re-enable — a
+                # lingering LV_TOK_PID would also block the re-enable kick (both start
+                # paths guard on -z LV_TOK_PID). The rebuilt strip simply rides the next
+                # frame — no flash, no bell (token activity is not "breaking").
+                _live_tokens_reap || :
                 if [ "$paused" = 0 ]; then
                     # local commit poll on its cadence
                     if [ "$SCOPE" != remote ] && [ "$(( now - last_local ))" -ge "$LV_INTERVAL" ]; then
@@ -827,25 +927,37 @@ EOF
                  if [ "$LV_MARQUEE" = 1 ]; then LV_MARQUEE=0; else LV_MARQUEE=1; fi
                  LV_RESIZE=1 ;;   # resize path recomputes geometry + full clear next pass
             t|T) # toggle the A.I. desk; the inline token column appears/disappears, so the
-                 # feed body width changes — re-lay-out (re-render + full clear), no row shift
-                 if [ "$LV_TOKENS" = 1 ]; then LV_TOKENS=0
+                 # feed body width changes — re-lay-out (re-render + full clear), no row shift.
+                 # A dead key while the usage master is off (GIT_TIMES_USAGE=off, or claude
+                 # not among the sources) — the desk must not bypass the global A.I.-desk
+                 # config; `git-times doctor` names that state.
+                 if ! _live_usage_allowed; then :
+                 elif [ "$LV_TOKENS" = 1 ]; then
+                     LV_TOKENS=0
+                     LV_TOK_PERSIST=0; _live_state_save   # resume this choice on the next launch
+                     LV_RESIZE=1
                  else
                      # re-arm the session baseline so "+Δ" growth restarts from this enable,
                      # not from a stale earlier on-period. The cached build below shows the
                      # totals immediately but no deltas (un-baselined); the kicked collect is
                      # the first to re-freeze the baseline and start counting growth.
                      LV_TOKENS=1; LV_TOK_BASELINED=0; _live_tokens_build   # index any cached rows now
-                     # kick a first poll now so the columns fill without waiting a full cadence
+                     # kick a first poll now so the columns fill without waiting a full
+                     # cadence; reap first — a collect that was in flight when the desk
+                     # was toggled off may have finished since, and its lingering PID
+                     # would otherwise swallow this kick.
+                     _live_tokens_reap || :
                      printf -v now '%(%s)T' -1
                      [ -z "$LV_TOK_PID" ] && { _live_tokens_start "$(( now - LV_LOOKBACK ))" "$now"; last_tokens="$now"; }
-                 fi
-                 _live_state_save             # resume this choice on the next launch
-                 LV_RESIZE=1 ;;   # resize path recomputes geometry + full clear next pass
+                     LV_TOK_PERSIST=1; _live_state_save   # resume this choice on the next launch
+                     LV_RESIZE=1
+                 fi ;;   # resize path recomputes geometry + full clear next pass
             c|C) # toggle the churn column — pure git, independent of the A.I. desk. The
                  # inline Δchurn cell appears/disappears, so the body width changes:
                  # re-lay-out (re-render + full clear), no row shift. Churn is captured at
                  # poll regardless, so toggling on shows every visible commit at once.
                  if [ "$LV_CHURN_ON" = 1 ]; then LV_CHURN_ON=0; else LV_CHURN_ON=1; fi
+                 LV_CHURN_PERSIST="$LV_CHURN_ON"
                  _live_state_save             # resume this choice on the next launch
                  LV_RESIZE=1 ;;
             *) : ;;
@@ -853,5 +965,7 @@ EOF
     done
 
     # ── normal-exit cleanup (the same helper the trap runs) ────────────────────
+    # Then drop the traps, so the cleanup does not run a second time at script exit.
     _live_cleanup
+    trap - EXIT INT TERM HUP QUIT WINCH
 }

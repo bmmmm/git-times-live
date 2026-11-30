@@ -182,7 +182,7 @@
 
   <h2>Install</h2>
   <div class="panel"><pre><span class="prompt">$</span> git clone https://github.com/bmmmm/git-times-live && cd git-times-live
-<span class="prompt">$</span> ./git-times-live                 <span class="d"># that's it — no build step, bash 4+ and git only</span>
+<span class="prompt">$</span> ./git-times-live                 <span class="d"># that's it — no build step, bash 4.4+ and git only</span>
 
 <span class="prompt">$</span> ln -s "$PWD/git-times-live" ~/.local/bin/git-times-live   <span class="d"># optional: on your PATH</span></pre></div>
 
@@ -236,7 +236,7 @@
 
   <h2>Zero everything</h2>
   <ul class="zero">
-    <li><b>No build step</b> — clone and run; bash 4+ and git are the whole dependency list</li>
+    <li><b>No build step</b> — clone and run; bash 4.4+ and git are the whole dependency list</li>
     <li><b>No daemons, no cache writes</b> — polls git directly, state lives on the screen</li>
     <li><b>No telemetry</b> — with <b>--scope local</b> nothing ever leaves your machine</li>
     <li><b>Fork-free heartbeat</b> — the per-tick frame spawns no subshell; your fans stay quiet</li>

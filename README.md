@@ -19,7 +19,7 @@ the A.I. desk and churn columns, lower-third marquee](docs/screenshot-channel.pn
 
 ## Install
 
-No build step, no runtime dependencies beyond **bash 4+** and **git** (plus
+No build step, no runtime dependencies beyond **bash 4.4+** and **git** (plus
 **jq** if you enable forge events). Just run it from the project directory:
 
 ```bash
@@ -66,6 +66,7 @@ Repo discovery and behaviour are env-driven:
 | Variable                          | Meaning                                            | Default  |
 |-----------------------------------|----------------------------------------------------|----------|
 | `GIT_TIMES_ROOTS`                 | space-separated roots to scan (plus the cwd repo)  | common code dirs |
+| `GIT_TIMES_AUTHORS`               | only commits by matching authors: a `git log --author` regex (basic POSIX syntax) or `@me` for each repo's git identity; `--authors ''` shows everyone for one run | empty (everyone) |
 | `GIT_TIMES_THEME`                 | accent palette                                     | `neon`   |
 | `GIT_TIMES_HIGHLIGHT`             | accent repo headings + type dots (`on`/`off`)      | `on`     |
 | `GIT_TIMES_LIVE_INTERVAL`         | local commit poll cadence (s)                      | `10`     |

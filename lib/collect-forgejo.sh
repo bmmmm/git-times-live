@@ -45,10 +45,12 @@ fi
 # The auth header carries the token, so it goes into a mode-600 -K config file (mktemp
 # creates it 0600) instead of -H on argv, where `ps` would expose it. A literal " or \
 # in a token would corrupt its quoted value, but forgejo tokens are [A-Za-z0-9]. Removed
-# on every exit path (incl. a signal mid-fetch) by the trap.
+# on every exit path by the EXIT trap. A signal exits (143): a trap that only removed
+# the file let the collector page on without credentials and print a payload.
 AUTHCF="$(mktemp "${TMPDIR:-/tmp}/gt-fj.XXXXXX")" || disabled "tmp-failed"
+trap 'rm -f "$AUTHCF"' EXIT
+trap 'exit 143' INT TERM HUP
 printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$AUTHCF"
-trap 'rm -f "$AUTHCF"' EXIT INT TERM HUP
 # Fetch up to 4 pages of the user's own feed; stop early once a page predates the
 # window. Concatenate into one array.
 _page() { curl -sS --max-time 4 -K "$AUTHCF" \
@@ -57,14 +59,16 @@ _page() { curl -sS --max-time 4 -K "$AUTHCF" \
     2>/dev/null; }
 # stop paging once the oldest row in a page is already before the window
 _predates() {  # _predates <page-body> — true when this page's oldest row < SINCE
+    # The shared toepoch honours the +/-HH:MM offset Forgejo stamps on .created; the
+    # first 19 chars alone read a -05:00 row 5 h early and stopped paging too soon.
     local oldest
-    oldest="$(printf '%s' "$1" | jq -r 'def te: .[0:19]|strptime("%Y-%m-%dT%H:%M:%S")|mktime; try (map(.created|(te? // 0))|min) catch 0' 2>/dev/null || echo 0)"
+    oldest="$(printf '%s' "$1" | jq -r "$(gn_toepoch_jq)"'try (map(.created|(toepoch? // 0))|min) catch 0' 2>/dev/null || echo 0)"
     [ "${oldest:-0}" -lt "$SINCE" ]
 }
 RAW="$(gn_page_feed 4 50 _page _predates)"
 [ -n "$RAW" ] || disabled "fetch-failed"
 
-printf '%s\n' "$RAW" | jq -s --argjson since "$SINCE" --argjson until "$UNTIL" "$(gn_toepoch_jq)$(gn_dark_jq)"'
+printf '%s\n' "$RAW" | jq -s --argjson since "$SINCE" --argjson until "$UNTIL" "$(gn_toepoch_jq)$(gn_dark_jq)$(gn_wire_cap_jq)"'
     # Forgejo activity .content is not a plain title: issue/PR actions carry a JSON
     # array [index, title] (title often empty), pushes carry {Commits:[...]}. Map each
     # to a human label so downstream (the paper wire + live broadcast) never shows raw
@@ -80,7 +84,7 @@ printf '%s\n' "$RAW" | jq -s --argjson since "$SINCE" --argjson until "$UNTIL" "
            elif ($j | type) == "object" then
                (($j.Commits // []) | length) as $n
                | (if $n > 0
-                  then (($j.HeadCommit.Message // ($j.Commits[-1].Message // "")) | tostring | split("\n")[0])
+                  then (($j.HeadCommit.Message // ($j.Commits[-1].Message // "")) | tostring | (split("\n")[0] // ""))
                   else "" end)
            else ($j | tostring) end)
         | gsub("\n"; " ") | .[0:60];
@@ -92,9 +96,8 @@ printf '%s\n' "$RAW" | jq -s --argjson since "$SINCE" --argjson until "$UNTIL" "
     | ($pages | map(select(type=="array")) | add) as $rows
     | if $rows == null then ($pages | gn_dark("forgejo"))
     else
-    # A leftover object beside real rows is the mid-paging gt_truncated marker.
-    ($pages | map(select(type=="object")) | length > 0) as $trunc
-    | $rows
+    # Objects beside real rows (an error body on a later page) are dropped here.
+    $rows
     # .ts alone is a bad dedup fallback: two distinct same-second events collapse.
     | map(. + {ts: (.created | (toepoch? // 0))})
     | map(select(.ts >= $since and .ts < $until))
@@ -102,13 +105,14 @@ printf '%s\n' "$RAW" | jq -s --argjson since "$SINCE" --argjson until "$UNTIL" "
     | {
         enabled: true,
         source: "forgejo",
-        truncated: $trunc,
-        prs_merged:    (map(select(.op_type=="merge_pull_request")) | length),
+        # An auto-merge is recorded as its own op_type, never beside merge_pull_request
+        # (models/activities/action.go, services/pull/merge.go in forgejo).
+        prs_merged:    (map(select(.op_type=="merge_pull_request" or .op_type=="auto_merge_pull_request")) | length),
         issues_closed: (map(select(.op_type=="close_issue"))        | length),
         pushes:        (map(select(.op_type=="commit_repo"))        | length),
         prs_opened:    (map(select(.op_type=="create_pull_request"))| length),
         issues_opened: (map(select(.op_type=="create_issue"))       | length),
-        events: (sort_by(-.ts) | .[0:12] | map({
+        events: (map({
             type: .op_type,
             kind: ((.op_type // "") as $o
                    | if   ($o|test("comment")) then "other"
@@ -120,7 +124,7 @@ printf '%s\n' "$RAW" | jq -s --argjson since "$SINCE" --argjson until "$UNTIL" "
             ts:   .ts,
             title: gt_title,
             source:"forgejo"
-        }))
+        }) | gn_wire_cap(12))
       }
     end
 ' 2>/dev/null || disabled "parse-failed"
